@@ -1,16 +1,25 @@
-"""One JSON CLI used by Codex, Claude, and one-shot reply watchers."""
+"""One CLI for local multi-agent messaging (inbox/mail) and provider-isolated Codex tasks."""
 from __future__ import annotations
 
 import argparse
 import asyncio
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import sys
 import uuid
 
 from . import __version__
-from .inbox import ConsumerBusyError
+from .gc import format_gc_text, run_gc
+from .inbox import ConsumerBusyError, InboxUsageError, format_inbox_list_text
+from .mail import (
+    DEFAULT_SCOPE,
+    MailUsageError,
+    format_mail_check_text,
+    format_mail_list_text,
+    format_mail_read_md,
+)
 from .runtime import Runtime, RuntimeFailure
 from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
@@ -21,12 +30,16 @@ class UsageFailure(RuntimeFailure):
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Local provider-isolated native Codex tasks")
+    p = argparse.ArgumentParser(
+        description="Local multi-agent collaboration bus (inbox/mail) and provider-isolated Codex tasks"
+    )
     p.add_argument("--home")
+    p.add_argument("--state-dir", help="Override persistent runtime state directory (or set CPR_STATE_DIR)")
     p.add_argument("--binary")
     p.add_argument("--app-socket")
     p.add_argument("--external", action="store_true")
-    p.add_argument("--sender")
+    p.add_argument("--as", dest="as_agent", help="Symmetric agent identity (or set CPR_AGENT)")
+    p.add_argument("--sender", help="Backward-compatible alias for --as")
     commands = p.add_subparsers(dest="command", required=True)
 
     def target(q):
@@ -107,8 +120,10 @@ def parser():
     q.add_argument("--no-advance", action="store_true")
     q.add_argument("--timeout", type=float, default=3600)
     q.add_argument("--idle-timeout", type=float, default=0)
+
     inbox = commands.add_parser("inbox").add_subparsers(dest="inbox_command", required=True)
     ipush = inbox.add_parser("push")
+    ipush.add_argument("--as", dest="sub_as", help="Agent identity (or global --as / CPR_AGENT)")
     ipush.add_argument("--channel", required=True)
     ipush.add_argument("--kind", required=True)
     ipush.add_argument("--summary", required=True)
@@ -125,12 +140,71 @@ def parser():
     ilist.add_argument("--unread-only", action="store_true")
     ilist.add_argument("--kind", action="append", default=[])
     ilist.add_argument("--limit", type=int)
+    ilist.add_argument("--format", choices=["json", "text"], default="json")
     iack = inbox.add_parser("ack")
     iack.add_argument("--channel", required=True)
     iack.add_argument("--consumer", required=True)
     ack_group = iack.add_mutually_exclusive_group(required=True)
     ack_group.add_argument("--seq", type=int)
     ack_group.add_argument("--latest", action="store_true")
+
+    mail = commands.add_parser("mail").add_subparsers(dest="mail_command", required=True)
+    msend = mail.add_parser("send")
+    msend.add_argument("--as", dest="sub_as", help="Sender identity (or global --as / CPR_AGENT)")
+    msend.add_argument("--scope", help="Logical project scope (or CPR_SCOPE, default: default)")
+    msend.add_argument("--to", action="append", default=[])
+    msend.add_argument("--broadcast", action="store_true")
+    msend.add_argument("--new", dest="allow_new", action="store_true", help="Register unseen recipient(s) in this scope")
+    msend.add_argument("--priority", choices=["normal", "blocking"], default="normal")
+    msend.add_argument("--subject")
+    mbody = msend.add_mutually_exclusive_group()
+    mbody.add_argument("--body")
+    mbody.add_argument("--body-file")
+    msend.add_argument("--ref", dest="refs", action="append", default=[])
+    msend.add_argument("--in-reply-to")
+    msend.add_argument("--reply-all", action="store_true")
+    msend.add_argument("--notify-inbox", help="Optional online inbox channel to poke after fsyncing mail")
+    mutation(msend)
+
+    mcheck = mail.add_parser("check")
+    mcheck.add_argument("--as", dest="sub_as", help="Reader identity (or global --as / CPR_AGENT)")
+    mcheck.add_argument("--scope", help="Logical project scope (or CPR_SCOPE, default: default)")
+    mcheck.add_argument("--limit", type=int, default=20)
+    mcheck.add_argument("--format", choices=["json", "text"], default="json")
+
+    mlist = mail.add_parser("list")
+    mlist.add_argument("--as", dest="sub_as", help="Reader identity (or global --as / CPR_AGENT)")
+    mlist.add_argument("--scope", help="Logical project scope (or CPR_SCOPE, default: default)")
+    mstate = mlist.add_mutually_exclusive_group()
+    mstate.add_argument("--unread", action="store_const", const="unread", dest="mail_state")
+    mstate.add_argument("--archived", action="store_const", const="archived", dest="mail_state")
+    mstate.add_argument("--all", action="store_const", const="all", dest="mail_state")
+    mlist.set_defaults(mail_state="unread")
+    mlist.add_argument("--priority", choices=["normal", "blocking"])
+    mlist.add_argument("--broadcast-only", action="store_true")
+    mlist.add_argument("--limit", type=int, default=20)
+    mlist.add_argument("--format", choices=["json", "text"], default="json")
+
+    mread = mail.add_parser("read")
+    mread.add_argument("--id", dest="mail_id", required=True)
+    mread.add_argument("--scope", help="Logical project scope (or CPR_SCOPE, default: default)")
+    mread.add_argument("--format", choices=["json", "md"], default="json")
+
+    mack = mail.add_parser("ack")
+    mack.add_argument("--as", dest="sub_as", help="Reader identity (or global --as / CPR_AGENT)")
+    mack.add_argument("--scope", help="Logical project scope (or CPR_SCOPE, default: default)")
+    mack_target = mack.add_mutually_exclusive_group(required=True)
+    mack_target.add_argument("--id", dest="mail_id")
+    mack_target.add_argument("--through", dest="through_seq", type=int)
+    mack.add_argument("--broadcast-only", action="store_true")
+    mack.add_argument("--note")
+
+    gc_p = commands.add_parser("gc")
+    gc_p.add_argument("--max-age-days", type=float, default=14.0)
+    gc_p.add_argument("--trim-inbox-days", type=float, default=None)
+    gc_p.add_argument("--dry-run", action="store_true")
+    gc_p.add_argument("--format", choices=["json", "text"], default="json")
+
     q = commands.add_parser("reply")
     target(q)
     q.add_argument("--source", required=True)
@@ -154,17 +228,74 @@ def _install_meta():
         return None
 
 
+def _resolve_actor(args) -> tuple[str | None, str | None]:
+    """Return (resolved_actor, explicit_actor) with precedence: --as > --sender > CPR_AGENT."""
+    explicit_values: list[str] = []
+    for flag, raw in (
+        ("--as", getattr(args, "as_agent", None)),
+        ("--sender", getattr(args, "sender", None)),
+        ("--as", getattr(args, "sub_as", None)),
+    ):
+        if raw is None:
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            raise UsageFailure(f"{flag} must not be empty or whitespace")
+        explicit_values.append(cleaned)
+    unique = list(dict.fromkeys(explicit_values))
+    if len(unique) > 1:
+        raise UsageFailure(f"Conflicting agent identity flags: {', '.join(unique)}")
+    explicit = unique[0] if unique else None
+    env_agent = (os.environ.get("CPR_AGENT") or "").strip() or None
+    return (explicit or env_agent), explicit
+
+
+def _resolve_scope(args) -> str:
+    raw = getattr(args, "scope", None)
+    if raw is not None:
+        if not raw.strip():
+            raise UsageFailure("--scope must not be empty or whitespace")
+        return raw
+    env_scope = os.environ.get("CPR_SCOPE")
+    if env_scope is not None:
+        if not env_scope.strip():
+            raise UsageFailure("CPR_SCOPE must not be empty or whitespace")
+        return env_scope
+    return DEFAULT_SCOPE
+
+
+def _render_output(args, result) -> str:
+    fmt = getattr(args, "format", "json")
+    if fmt == "json":
+        return json.dumps(result, ensure_ascii=True, indent=2)
+    if args.command == "mail":
+        if args.mail_command == "check":
+            return format_mail_check_text(result)
+        if args.mail_command == "list":
+            return format_mail_list_text(result)
+        if args.mail_command == "read":
+            return format_mail_read_md(result)
+    if args.command == "inbox" and args.inbox_command == "list":
+        return format_inbox_list_text(result)
+    if args.command == "gc":
+        return format_gc_text(result)
+    return json.dumps(result, ensure_ascii=True, indent=2)
+
+
 async def run(args, *, commit_callbacks=None):
     command = args.command
     if command == "_watch":
         return await run_watcher(args.path)
+
+    actor, explicit_actor = _resolve_actor(args)
     mutating = (
         command in {"create", "fork", "resume", "send", "reply", "interrupt"}
         or (command == "server" and args.server_command != "status")
         or (command == "inbox" and args.inbox_command == "push")
+        or (command == "mail" and args.mail_command in {"send", "ack"})
     )
-    if args.external and mutating and not args.sender:
-        raise RuntimeFailure("External writes require --sender attribution")
+    if args.external and mutating and not explicit_actor:
+        raise RuntimeFailure("External writes require --as or --sender attribution")
     if getattr(args, "timeout", 0) < 0:
         raise RuntimeFailure("Timeout must be nonnegative")
     if getattr(args, "idle_timeout", 0) < 0:
@@ -177,7 +308,7 @@ async def run(args, *, commit_callbacks=None):
     if getattr(args, "message_file", None):
         body = Path(args.message_file).read_text(encoding="utf-8")
     if args.external and body is not None:
-        body = f"[From {args.sender}, an external agent, via codex-provider-runtime.]\n\n"+body
+        body = f"[From {explicit_actor}, an external agent, via codex-provider-runtime.]\n\n" + body
     if command in {"create", "fork", "resume"} and body is None and (args.wait or args.reply_to or args.consumer):
         raise RuntimeFailure("--wait/--reply-to/--consumer require a message")
     if command == "send" and args.mode == "queue" and (args.wait or args.reply_to):
@@ -196,7 +327,9 @@ async def run(args, *, commit_callbacks=None):
             or bool(args.inbox or args.wake_on_marker or args.consumer or args.idle_timeout or args.no_advance)
         )
         if args.turn and is_multi_wait:
-            raise UsageFailure("--turn is only supported for single-thread wait without multi-target, inbox, marker, consumer, or idle-timeout options")
+            raise UsageFailure(
+                "--turn is only supported for single-thread wait without multi-target, inbox, marker, consumer, or idle-timeout options"
+            )
 
     if command == "inbox":
         if args.inbox_command == "list":
@@ -207,13 +340,97 @@ async def run(args, *, commit_callbacks=None):
         elif args.inbox_command == "ack" and args.seq is not None and args.seq < 0:
             raise UsageFailure("--seq must be nonnegative")
 
-    needs_binary = not (command == "inbox" or (command == "wait" and not args.thread and not args.name))
-    runtime = Runtime(args.home, args.binary, args.app_socket, require_binary=needs_binary)
+    if command == "gc":
+        if args.max_age_days < 0:
+            raise UsageFailure("--max-age-days must be nonnegative")
+        if args.trim_inbox_days is not None and args.trim_inbox_days < 0:
+            raise UsageFailure("--trim-inbox-days must be nonnegative")
+
+    needs_binary = not (
+        command in {"inbox", "mail", "gc"}
+        or (command == "wait" and not args.thread and not args.name)
+    )
+    runtime = Runtime(
+        args.home,
+        args.binary,
+        args.app_socket,
+        state_dir=getattr(args, "state_dir", None),
+        require_binary=needs_binary,
+    )
     tasks = Tasks(runtime)
     request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
-    description = {k: v for k, v in vars(args).items() if k not in {"request_id", "wait", "reply_to", "timeout", "consumer"}}
+    description = {
+        k: v
+        for k, v in vars(args).items()
+        if k not in {"request_id", "wait", "reply_to", "timeout", "consumer", "format"}
+    }
+    if actor is not None:
+        description["actor"] = actor
     if body is not None:
         description["message"] = body
+
+    if command == "gc":
+        return run_gc(
+            runtime.state,
+            runtime.run,
+            max_age_days=args.max_age_days,
+            trim_inbox_days=args.trim_inbox_days,
+            dry_run=args.dry_run,
+        )
+
+    if command == "mail":
+        scope = _resolve_scope(args)
+        if args.mail_command == "send":
+            if not actor:
+                raise UsageFailure("mail send requires an identity via --as, --sender, or CPR_AGENT")
+            mail_body = args.body
+            if args.body_file:
+                mail_body = Path(args.body_file).read_text(encoding="utf-8")
+            return await tasks.mail.send(
+                scope=scope,
+                sender=actor,
+                to=args.to or None,
+                broadcast=args.broadcast,
+                allow_new=args.allow_new,
+                priority=args.priority,
+                subject=args.subject,
+                body=mail_body,
+                refs=args.refs,
+                in_reply_to=args.in_reply_to,
+                reply_all=args.reply_all,
+                request_id=args.request_id,
+                notify_inbox=args.notify_inbox,
+                inbox_store=tasks.inboxes if args.notify_inbox else None,
+            )
+        if args.mail_command == "check":
+            if not actor:
+                raise UsageFailure("mail check requires a reader identity via --as, --sender, or CPR_AGENT")
+            if args.limit < 0:
+                raise UsageFailure("--limit must be nonnegative")
+            return await tasks.mail.check(scope=scope, reader=actor, limit=args.limit)
+        if args.mail_command == "list":
+            if not actor:
+                raise UsageFailure("mail list requires a reader identity via --as, --sender, or CPR_AGENT")
+            return await tasks.mail.list_mail(
+                scope=scope,
+                reader=actor,
+                state=args.mail_state,
+                priority=args.priority,
+                broadcast_only=args.broadcast_only,
+                limit=args.limit,
+            )
+        if args.mail_command == "read":
+            return tasks.mail.read_mail(scope=scope, mail_id=args.mail_id)
+        if not actor:
+            raise UsageFailure("mail ack requires a reader identity via --as, --sender, or CPR_AGENT")
+        return await tasks.mail.ack(
+            scope=scope,
+            reader=actor,
+            mail_id=args.mail_id,
+            through_seq=args.through_seq,
+            broadcast_only=args.broadcast_only,
+            note=args.note,
+        )
 
     if command == "inbox":
         if args.inbox_command == "push":
@@ -233,7 +450,7 @@ async def run(args, *, commit_callbacks=None):
                 "channel": args.channel,
                 "kind": args.kind,
                 "summary": args.summary,
-                "sender": args.sender,
+                "sender": actor,
                 "thread": args.thread,
                 "phase": args.phase,
                 "detailsPath": args.details_path,
@@ -246,7 +463,7 @@ async def run(args, *, commit_callbacks=None):
                     args.channel,
                     kind=args.kind,
                     summary=args.summary,
-                    sender=args.sender,
+                    sender=actor,
                     thread_id=args.thread,
                     phase=args.phase,
                     details_path=args.details_path,
@@ -279,16 +496,26 @@ async def run(args, *, commit_callbacks=None):
             rows = await runtime.status()
             if getattr(args, "provider", None):
                 rows = [r for r in rows if r["provider"] == args.provider]
-            out = {"version": __version__, "home": str(runtime.home), "binary": runtime.binary,
-                "runtimeDirectory": str(runtime.run), "servers": rows}
+            out = {
+                "version": __version__,
+                "home": str(runtime.home),
+                "stateDirectory": str(runtime.state),
+                "binary": runtime.binary,
+                "runtimeDirectory": str(runtime.run),
+                "inboxChannelCount": len(tasks.inboxes.known_channels()),
+                "mailScopes": tasks.mail.list_scopes(),
+                "servers": rows,
+            }
             meta = _install_meta()
             if meta is not None:
                 out["installMeta"] = meta
             return out
+
         async def server_operation():
             if args.server_command == "ensure":
                 return asdict(await runtime.endpoint(args.provider))
             return await runtime.stop(args.provider)
+
         return await tasks.mutate(request_id, description, server_operation)
     if command in {"list", "find"}:
         rows = await tasks.list(args.provider, args.archived)
@@ -329,11 +556,26 @@ async def run(args, *, commit_callbacks=None):
         if getattr(args, attr, None) is not None:
             context[field] = getattr(args, attr)
     if command in {"create", "fork"}:
-        result = await tasks.mutate(request_id, description, lambda: tasks.create(provider=args.provider, source=source,
-            title=args.title, cwd=args.cwd, model=args.model, effort=args.effort, context=context))
+        result = await tasks.mutate(
+            request_id,
+            description,
+            lambda: tasks.create(
+                provider=args.provider,
+                source=source,
+                title=args.title,
+                cwd=args.cwd,
+                model=args.model,
+                effort=args.effort,
+                context=context,
+            ),
+        )
         row = {"id": result["threadId"], "modelProvider": result["provider"]}
     elif command == "resume":
-        result = await tasks.mutate(request_id, description, lambda: tasks.resume(row, model=args.model, effort=args.effort, context=context))
+        result = await tasks.mutate(
+            request_id,
+            description,
+            lambda: tasks.resume(row, model=args.model, effort=args.effort, context=context),
+        )
     elif command == "read":
         return {"thread": await tasks.read(row)}
     elif command == "interrupt":
@@ -348,12 +590,28 @@ async def run(args, *, commit_callbacks=None):
     else:
         result = {}
     if body is not None:
-        send_id = request_id if command == "send" else request_id+":send"
+        send_id = request_id if command == "send" else request_id + ":send"
         consumer = getattr(args, "consumer", None)
-        receipt = await tasks.mutate(send_id, {"command": "send", "thread": row["id"], "body": body,
-            "mode": getattr(args, "mode", "followup"), "model": args.model, "effort": args.effort},
-            lambda: tasks.send(row, body, mode=getattr(args, "mode", "followup"), model=args.model,
-                effort=args.effort, message_id=send_id, consumer=consumer))
+        receipt = await tasks.mutate(
+            send_id,
+            {
+                "command": "send",
+                "thread": row["id"],
+                "body": body,
+                "mode": getattr(args, "mode", "followup"),
+                "model": args.model,
+                "effort": args.effort,
+            },
+            lambda: tasks.send(
+                row,
+                body,
+                mode=getattr(args, "mode", "followup"),
+                model=args.model,
+                effort=args.effort,
+                message_id=send_id,
+                consumer=consumer,
+            ),
+        )
         result = {**result, **receipt}
         if destination:
             result.update(tasks.launch_watcher(row, receipt["turnId"], destination, send_id, timeout=0))
@@ -369,11 +627,11 @@ def main(argv=None):
         result = asyncio.run(run(args, commit_callbacks=commit_callbacks))
         # ASCII JSON survives Windows legacy console encodings; JSON decoders
         # recover the original Unicode titles, messages and paths exactly.
-        print(json.dumps(result, ensure_ascii=True, indent=2), flush=True)
+        print(_render_output(args, result), flush=True)
         for callback in commit_callbacks:
             callback()
         return status_code(result)
-    except (UsageFailure, ConsumerBusyError) as error:
+    except (UsageFailure, ConsumerBusyError, MailUsageError, InboxUsageError) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 2
     except (RuntimeFailure, RpcError, TransportError, OSError, ValueError, TimeoutError) as error:

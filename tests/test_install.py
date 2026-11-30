@@ -62,13 +62,13 @@ class InstallTests(unittest.TestCase):
             destination = self.destination(home)
             self.assertTrue(destination.is_dir())
             self.assertFalse(destination.is_symlink())
-            self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['usage.md'])
+            self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['architecture.md', 'messaging.md', 'usage.md'])
             for excluded in ['.git', '.venv', 'experiments', 'tests', 'src/codex_provider_runtime/__pycache__']:
                 self.assertFalse((destination / excluded).exists())
             self.assertEqual((home / 'config.toml').read_text(), 'fixture = "preserve"\n')
         self.assertEqual(sorted(p.name for p in (self.codex / 'skills').iterdir()), sorted(installer.CODEX_SKILLS))
-        self.assertEqual(sorted(p.name for p in (self.claude / 'skills').iterdir()), ['codex-provider-external'])
-        for home, names in [(self.codex, installer.CODEX_SKILLS), (self.claude, ('codex-provider-external',))]:
+        self.assertEqual(sorted(p.name for p in (self.claude / 'skills').iterdir()), sorted(installer.EXTERNAL_SKILLS))
+        for home, names in [(self.codex, installer.CODEX_SKILLS), (self.claude, installer.EXTERNAL_SKILLS)]:
             for name in names:
                 link = home / 'skills' / name
                 self.assertEqual(link.resolve(), self.destination(home) / 'skills' / name)
@@ -183,7 +183,7 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.codex / 'tool-sources').exists())
         dest = self.destination(gemini)
         self.assertTrue(dest.is_dir())
-        self.assertEqual(sorted(p.name for p in (gemini / 'skills').iterdir()), ['codex-provider-external'])
+        self.assertEqual(sorted(p.name for p in (gemini / 'skills').iterdir()), sorted(installer.EXTERNAL_SKILLS))
         meta = json.loads((dest / 'BUILD_META.json').read_text(encoding='utf-8'))
         self.assertIn('version', meta) and self.assertIn('installedAtUtc', meta)
 

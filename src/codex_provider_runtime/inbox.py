@@ -4,28 +4,36 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import copy
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import socket
+import tempfile
 import time
 import uuid
 
+from .mail import closest_matches
 from .state import FileLock, atomic_json, key, locked, private_dir, read_json
 
 
 UNIX_DGRAM_SUPPORTED = os.name != "nt" and hasattr(socket, "AF_UNIX")
 _MARKER_BOUNDARY_CHARS = frozenset(" \t:|]-),.;!?")
+MAX_INBOX_EVENT_BYTES = 16 * 1024
 
 
 class ConsumerBusyError(RuntimeError):
     """Another wait process already holds the lease for this consumer."""
 
 
+class InboxUsageError(ValueError):
+    """Semantic validation error for inbox operations (maps to CLI exit code 2)."""
+
+
 def validate_name(value: str, label: str) -> str:
     cleaned = (value or "").strip()
     if not cleaned or len(cleaned) > 128 or any(ord(ch) < 32 for ch in cleaned):
-        raise ValueError(f"Invalid {label}: must be 1-128 printable characters")
+        raise InboxUsageError(f"Invalid {label}: must be 1-128 printable characters")
     return cleaned
 
 
@@ -220,6 +228,19 @@ class InboxStore:
     def lock_path(self, channel: str) -> Path:
         return self.root / f"{key(validate_name(channel, 'channel'))}.lock"
 
+    def known_channels(self) -> list[str]:
+        if not self.root.is_dir():
+            return []
+        names: set[str] = set()
+        for meta_file in self.root.glob("*.meta.json"):
+            try:
+                meta = read_json(meta_file)
+            except (json.JSONDecodeError, OSError):
+                continue
+            if isinstance(meta, dict) and isinstance(meta.get("channel"), str) and meta["channel"].strip():
+                names.add(meta["channel"])
+        return sorted(names)
+
     def _read_lines(self, channel: str) -> list[dict]:
         path = self.events_path(channel)
         if not path.is_file():
@@ -263,10 +284,19 @@ class InboxStore:
         channel = validate_name(channel, "channel")
         kind = validate_name(kind, "kind")
         if not summary or not summary.strip():
-            raise ValueError("Inbox summary must be non-empty")
+            raise InboxUsageError("Inbox summary must be non-empty")
         ch_key = key(channel)
         private_dir(self.root)
+        new_channel_warning: str | None = None
         async with locked(self.lock_path(channel), timeout=30):
+            existed = self.meta_path(channel).is_file() or self.events_path(channel).is_file()
+            if not existed:
+                existing = self.known_channels()
+                similar = closest_matches(channel, existing)
+                if similar:
+                    new_channel_warning = (
+                        f"Created new inbox channel '{channel}'; similar existing channel(s): {', '.join(similar)}"
+                    )
             seq = self.latest_seq(channel) + 1
             now = time.time()
             record: dict = {
@@ -289,14 +319,57 @@ class InboxStore:
                 record["payload"] = payload
             if request_id is not None:
                 record["requestId"] = request_id
+            serialized = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+            if len(serialized.encode("utf-8")) > MAX_INBOX_EVENT_BYTES:
+                raise InboxUsageError(
+                    f"Inbox event exceeds {MAX_INBOX_EVENT_BYTES} bytes; write large content to a workspace file and pass --details-path instead"
+                )
             events_file = self.events_path(channel)
-            with events_file.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            fd = os.open(str(events_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as stream:
+                stream.write(serialized + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
             atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": seq, "updatedAt": now})
         notified = poke_doorbells(self.run_dir, channel)
-        return {**record, "notifiedListeners": notified}
+        result = {**record, "notifiedListeners": notified}
+        if new_channel_warning is not None:
+            result["warning"] = new_channel_warning
+        return result
+
+    def trim_before(self, channel: str, cutoff_ts: float, *, dry_run: bool = False) -> dict:
+        """Trim events older than cutoff_ts while strictly preserving high-watermark lastSeq."""
+        channel = validate_name(channel, "channel")
+        events_file = self.events_path(channel)
+        if not events_file.is_file():
+            return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
+        with FileLock(self.lock_path(channel), timeout=30):
+            if not events_file.is_file():
+                return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
+            old_size = events_file.stat().st_size
+            rows = self._read_lines(channel)
+            high = self.latest_seq(channel)
+            kept = [row for row in rows if float(row.get("ts") or 0) >= cutoff_ts]
+            removed = len(rows) - len(kept)
+            if removed <= 0:
+                return {"channel": channel, "removedEvents": 0, "keptEvents": len(rows), "bytesFreed": 0}
+            rendered = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in kept)
+            new_size = len(rendered.encode("utf-8"))
+            bytes_freed = max(0, old_size - new_size)
+            if not dry_run:
+                fd, tmp_name = tempfile.mkstemp(prefix=".trim-", dir=events_file.parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        stream.write(rendered)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(tmp_name, events_file)
+                finally:
+                    if os.path.exists(tmp_name):
+                        os.unlink(tmp_name)
+                # Ensure meta.json retains the monotonic high-watermark even if all lines were trimmed.
+                atomic_json(self.meta_path(channel), {"channel": channel, "lastSeq": high, "updatedAt": time.time()})
+            return {"channel": channel, "removedEvents": removed, "keptEvents": len(kept), "bytesFreed": bytes_freed}
 
     def read(
         self,
@@ -321,6 +394,24 @@ class InboxStore:
         if limit is not None and limit >= 0:
             matched = matched[-limit:] if limit > 0 else []
         return matched, high
+
+
+def format_inbox_list_text(data: dict) -> str:
+    cursor_part = f" | cursorSeq={data['cursorSeq']}" if data.get("cursorSeq") is not None else ""
+    lines = [
+        f"Inbox | channel={data['channel']} | lastSeq={data['lastSeq']}{cursor_part}",
+    ]
+    messages = data.get("messages") or []
+    if not messages:
+        lines.append("(empty)")
+        return "\n".join(lines)
+    for item in messages:
+        ts_str = datetime.fromtimestamp(item["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if item.get("ts") else "-"
+        sender = f" from={item['sender']}" if item.get("sender") else ""
+        lines.append(f"- #{item['seq']} [{item['kind']}] ({ts_str}){sender} | {item['summary']}")
+        if item.get("detailsPath"):
+            lines.append(f"    details={item['detailsPath']}")
+    return "\n".join(lines)
 
 
 class CursorStore:

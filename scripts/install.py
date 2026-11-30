@@ -26,8 +26,18 @@ import uuid
 
 
 NAME = "codex-provider-runtime"
-CODEX_SKILLS = ("codex-provider-tasks", "codex-provider-external", "codex-delegation")
-FILES = ("README.md", "pyproject.toml", "docs/usage.md", "scripts/run.py", "scripts/install.py")
+CODEX_SKILLS = ("agent-mailbox", "codex-provider-tasks", "codex-provider-external", "codex-delegation")
+EXTERNAL_SKILLS = ("agent-mailbox", "codex-provider-external")
+FILES = (
+    "README.md",
+    "README.zh-CN.md",
+    "pyproject.toml",
+    "docs/usage.md",
+    "docs/messaging.md",
+    "docs/architecture.md",
+    "scripts/run.py",
+    "scripts/install.py",
+)
 
 
 class InstallError(RuntimeError):
@@ -181,11 +191,11 @@ def install(source, codex_home, claude_home, target="both", python=sys.executabl
             continue
         home = Path(home).expanduser().resolve()
         selected.append({"kind": kind, "home": home, "destination": home / "tool-sources" / NAME,
-                         "skills": CODEX_SKILLS if kind == "codex" else ("codex-provider-external",)})
+                         "skills": CODEX_SKILLS if kind == "codex" else EXTERNAL_SKILLS})
     for idx, extra in enumerate(external_homes or [], start=1):
         home = Path(extra).expanduser().resolve()
         selected.append({"kind": f"external:{home.name or idx}", "home": home, "destination": home / "tool-sources" / NAME,
-                         "skills": ("codex-provider-external",)})
+                         "skills": EXTERNAL_SKILLS})
     if not selected:
         raise InstallError("No install targets selected; specify --target or --external-home")
     if len({item["home"] for item in selected}) != len(selected):

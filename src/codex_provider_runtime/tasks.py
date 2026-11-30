@@ -13,6 +13,7 @@ import time
 import uuid
 
 from .inbox import CursorStore, InboxDoorbell, InboxStore, match_markers, validate_name
+from .mail import MailStore
 from .runtime import Endpoint, Runtime, RuntimeFailure
 from .state import FileLock, atomic_json, key, locked, read_json
 from .transport import RpcError, TransportError
@@ -60,6 +61,10 @@ class Tasks:
     @property
     def cursors(self) -> CursorStore:
         return CursorStore(self.runtime.state, self._run_dir)
+
+    @property
+    def mail(self) -> MailStore:
+        return MailStore(self.runtime.state)
 
     async def catalogs(self):
         primary = await self.runtime.catalog()
@@ -485,7 +490,11 @@ class Tasks:
                             ikind = rec.get("kind", "info")
                             if ikind in _INBOX_ERROR_KINDS:
                                 severity = "error"
-                            elif ikind in _INBOX_WARNING_KINDS:
+                            elif ikind in _INBOX_WARNING_KINDS or (
+                                ikind == "mail"
+                                and isinstance(rec.get("payload"), dict)
+                                and rec["payload"].get("priority") == "blocking"
+                            ):
                                 severity = "warning"
                             else:
                                 severity = "info"
@@ -875,7 +884,8 @@ class Tasks:
                 return {"watchId": job_id, "watchState": previous["state"], "watchFile": str(path)}
             atomic_json(path, {"state": "pending", "source": source, "destination": destination,
                 "turnId": turn_id, "requestId": request_id+":reply", "timeout": timeout,
-                "home": str(self.runtime.home), "binary": self.runtime.binary, "appSocket": self.runtime.app_socket})
+                "home": str(self.runtime.home), "stateDir": getattr(self.runtime, "custom_state", None),
+                "binary": self.runtime.binary, "appSocket": self.runtime.app_socket})
             kwargs = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
             source_root = Path(__file__).resolve().parents[2]
             env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(source_root/"src"), str(source_root/"runtime-deps")])}
@@ -893,7 +903,7 @@ async def run_watcher(path: Path):
         job.update(state="running", pid=os.getpid())
         atomic_json(path, job)
         try:
-            tasks = Tasks(Runtime(job["home"], job["binary"], job["appSocket"]))
+            tasks = Tasks(Runtime(job["home"], job["binary"], job["appSocket"], state_dir=job.get("stateDir")))
             result = await tasks.wait(job["source"], job["turnId"], job["timeout"])
             if result["status"] not in TERMINAL:
                 job.update(state="waiting" if result["status"] == "waitingForInput" else "failed", result=result)

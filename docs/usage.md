@@ -3,10 +3,14 @@
 Run `python scripts/run.py` from the runtime root, or use the absolute path to that script from another working directory. It imports the shared CLI from `src`; choose the installed Python environment containing the project's dependencies. Global options precede the command:
 
 ```text
-cpr [--home PATH] [--binary PATH] [--app-socket PATH] [--external] [--sender NAME] COMMAND
+cpr [--home PATH] [--state-dir PATH] [--binary PATH] [--app-socket PATH] [--external] [--as NAME | --sender NAME] COMMAND
 ```
 
-`cpr` is the installed entry point for the same implementation. On Windows, use the matching Codex binary with its byte-proxy transport; a private runtime socket directory with an appropriate user ACL is required. `--home` selects the native Codex home, defaulting to CODEX_HOME or `~/.codex`. Provider IDs and authentication come from native Codex configuration and its environment. The runtime does not copy a separate provider catalog. Never put credential values in command arguments or messages.
+`cpr` is the installed entry point for the same implementation. For detailed documentation of Layer 2 symmetric messaging (`mail`, `inbox`, `gc`), see [messaging](messaging.md). For dual-layer architecture, disk layout, and safety boundaries, see [architecture](architecture.md).
+
+On Windows, use the matching Codex binary with its byte-proxy transport; a private runtime socket directory with an appropriate user ACL is required. `--home` selects the native Codex home, defaulting to `CODEX_HOME` or `~/.codex`. `--state-dir` (or `CPR_STATE_DIR`) overrides the persistent runtime state root (default `$CODEX_HOME/provider-runtime`). `--as` (or `CPR_AGENT`, alias `--sender`) sets symmetric agent identity; conflicting explicit `--as` and `--sender` values exit `2`. Provider IDs and authentication come from native Codex configuration and its environment. Never put credential values in command arguments or messages.
+
+Pure Layer 2 commands (`mail`, `inbox`, `gc`, and inbox-only `wait`) require **no Codex binary**.
 
 Command results and runtime errors are JSON; argparse help and usage errors use its standard text output. Inspect both process status and returned operation status. A transport timeout, a receipt, or a successful send does not establish successful inference. Commands that mutate state accept `--request-id` for receipt deduplication; retain that ID and inspect current state before retrying an uncertain write. Deduplication does not justify replaying an operation under a new ID.
 
@@ -115,17 +119,21 @@ Key behaviors in multi-target mode:
 Append-only JSONL channels live under `$CODEX_HOME/provider-runtime/inboxes/` with `FileLock` serialization, monotonic high-watermark sequence numbers, and zero-polling `AF_UNIX` DGRAM doorbells on Linux/POSIX (automatic stat-polling fallback on Windows):
 
 ```bash
-# Push a mid-turn structured escalation (external callers must include --sender)
-python scripts/run.py inbox push --channel agy-coord --kind blocked --summary "Build failed on stage 2" --thread THREAD_A --phase B --details-path /abs/path/report.md --request-id PUSH_1
+# Push a mid-turn structured escalation (external callers must include --as or --sender)
+python scripts/run.py inbox push --as worker-1 --channel agy-coord --kind blocked --summary "Build failed on stage 2" --thread THREAD_A --phase B --details-path /abs/path/report.md --request-id PUSH_1
 
-# Inspect channel history or unread items for a consumer
-python scripts/run.py inbox list --channel agy-coord --consumer agy-main --unread-only --limit 20
+# Audit channel history or unread items (supports --format json|text)
+python scripts/run.py inbox list --channel agy-coord --consumer agy-main --unread-only --limit 20 --format text
 
 # Manually advance a consumer's inbox cursor (e.g. skip backlog before arming)
 python scripts/run.py inbox ack --channel agy-coord --consumer agy-main --latest
 ```
 
 Ignored kinds (such as `progress` heartbeats when waiting with `--inbox-kind blocked`) remain persisted in the channel JSONL for audit via `inbox list` without waking the listener.
+
+## Offline pull-only mail and state GC
+
+For full details and examples of `cpr mail send|check|list|read|ack` (scoped single-table JSONL storage, per-reader broadcast acks, typo guards, `--notify-inbox` bridging, `--format text|md`) and `cpr gc` (safe cleanup of expired `receipts/` and `watches/` plus optional inbox trimming), see [messaging](messaging.md).
 
 ## Reply delivery
 
@@ -146,10 +154,10 @@ External callers use the same entry point and local service registry, with globa
 
 ```bash
 python scripts/run.py --external find --name "Task title"
-python scripts/run.py --external --sender Claude send --thread THREAD_ID --message-file /absolute/path/brief.txt --wait --request-id EXTERNAL_REQUEST_ID
+python scripts/run.py --external --as Claude send --thread THREAD_ID --message-file /absolute/path/brief.txt --wait --request-id EXTERNAL_REQUEST_ID
 ```
 
-Read-only operations do not require sender attribution. Mutating operations require `--sender`; this label records origin and adds no permission. External send/create/resume use the same automatic service ensure and provider checks. Claude's installed external skill resolves its own code tree and calls this shared CLI; no old wrapper is needed.
+Read-only operations do not require identity attribution. Mutating operations require `--as` or `--sender`; this label records origin and adds no permission. External send/create/resume use the same automatic service ensure and provider checks. Claude's installed external skill resolves its own code tree and calls this shared CLI; no old wrapper is needed.
 
 ## Native delegation
 

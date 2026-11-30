@@ -73,7 +73,7 @@ class Endpoint:
 
 
 class Runtime:
-    def __init__(self, home=None, binary=None, app_socket=None, *, require_binary: bool = True):
+    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, require_binary: bool = True):
         self.home = Path(home or os.environ.get("CODEX_HOME") or Path.home()/".codex").expanduser().resolve()
         if require_binary:
             self.binary = discover_binary(binary)
@@ -83,10 +83,13 @@ class Runtime:
             except RuntimeFailure:
                 self.binary = binary or "codex"
         self.app_socket = str(app_socket or os.environ.get("CODEX_APP_SERVER_SOCKET") or self.home/"app-server-control"/"app-server-control.sock")
-        self.state = private_dir(self.home/"provider-runtime")
+        custom_state = state_dir or os.environ.get("CPR_STATE_DIR")
+        self.state = private_dir(Path(custom_state).expanduser().resolve() if custom_state else self.home/"provider-runtime")
+        self.custom_state = str(self.state) if custom_state else None
         # Keep AF_UNIX paths short. This is transient machine-local state.
         base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
-        self.run = private_dir(base/("cpr-"+key(str(self.home)+str(os.getuid() if hasattr(os, "getuid") else Path.home()))[:12]))
+        run_seed = str(self.state) if custom_state else str(self.home)
+        self.run = private_dir(base/("cpr-"+key(run_seed+str(os.getuid() if hasattr(os, "getuid") else Path.home()))[:12]))
         private_socket_directory(self.run)
         self.config = self._read_config()
         profile = self.config.get("profiles", {}).get(self.config.get("profile"), {})
