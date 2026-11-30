@@ -15,6 +15,7 @@ import tomllib
 
 import psutil
 
+from .config import resolve_state_dir
 from .state import atomic_json, key, locked, private_dir, read_json
 from .transport import Rpc, RpcError, TransportError
 
@@ -74,7 +75,8 @@ class Endpoint:
 
 class Runtime:
     def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, require_binary: bool = True):
-        self.home = Path(home or os.environ.get("CODEX_HOME") or Path.home()/".codex").expanduser().resolve()
+        resolved = resolve_state_dir(home=home, state_dir=state_dir)
+        self.home = resolved["codexHome"]
         if require_binary:
             self.binary = discover_binary(binary)
         else:
@@ -83,12 +85,13 @@ class Runtime:
             except RuntimeFailure:
                 self.binary = binary or "codex"
         self.app_socket = str(app_socket or os.environ.get("CODEX_APP_SERVER_SOCKET") or self.home/"app-server-control"/"app-server-control.sock")
-        custom_state = state_dir or os.environ.get("CPR_STATE_DIR")
-        self.state = private_dir(Path(custom_state).expanduser().resolve() if custom_state else self.home/"provider-runtime")
-        self.custom_state = str(self.state) if custom_state else None
+        self.state_source = resolved["stateSource"]
+        self.config_file = resolved["configFile"]
+        self.state = private_dir(resolved["effectiveStateDir"])
+        self.custom_state = str(self.state) if resolved["usingCustomState"] else None
         # Keep AF_UNIX paths short. This is transient machine-local state.
         base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
-        run_seed = str(self.state) if custom_state else str(self.home)
+        run_seed = str(self.state) if resolved["usingCustomState"] else str(self.home)
         self.run = private_dir(base/("cpr-"+key(run_seed+str(os.getuid() if hasattr(os, "getuid") else Path.home()))[:12]))
         private_socket_directory(self.run)
         self.config = self._read_config()

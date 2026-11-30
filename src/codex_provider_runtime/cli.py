@@ -11,6 +11,14 @@ import sys
 import uuid
 
 from . import __version__
+from .config import (
+    ConfigError,
+    ConfigUsageError,
+    clear_state_dir,
+    format_config_text,
+    resolve_state_dir,
+    save_state_dir,
+)
 from .gc import format_gc_text, run_gc
 from .inbox import ConsumerBusyError, InboxUsageError, format_inbox_list_text
 from .mail import (
@@ -205,6 +213,14 @@ def parser():
     gc_p.add_argument("--dry-run", action="store_true")
     gc_p.add_argument("--format", choices=["json", "text"], default="json")
 
+    cfg = commands.add_parser("config").add_subparsers(dest="config_command", required=True)
+    cfg_show = cfg.add_parser("show")
+    cfg_show.add_argument("--format", choices=["json", "text"], default="json")
+    cfg_set = cfg.add_parser("set")
+    cfg_set.add_argument("--state-dir", dest="config_state_dir", required=True, help="Persistent custom state directory shared across agents")
+    cfg_unset = cfg.add_parser("unset")
+    cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", required=True, help="Remove configured stateDir and revert to default")
+
     q = commands.add_parser("reply")
     target(q)
     q.add_argument("--source", required=True)
@@ -279,6 +295,8 @@ def _render_output(args, result) -> str:
         return format_inbox_list_text(result)
     if args.command == "gc":
         return format_gc_text(result)
+    if args.command == "config" and args.config_command == "show":
+        return format_config_text(result)
     return json.dumps(result, ensure_ascii=True, indent=2)
 
 
@@ -286,6 +304,20 @@ async def run(args, *, commit_callbacks=None):
     command = args.command
     if command == "_watch":
         return await run_watcher(args.path)
+
+    if command == "config":
+        if args.config_command == "set":
+            return save_state_dir(args.config_state_dir)
+        if args.config_command == "unset":
+            return clear_state_dir()
+        resolved = resolve_state_dir(home=args.home, state_dir=args.state_dir, inspect_config=True)
+        return {
+            "configFile": str(resolved["configFile"]),
+            "configExists": resolved["configExists"],
+            "configuredStateDir": resolved["configuredStateDir"],
+            "effectiveStateDir": str(resolved["effectiveStateDir"]),
+            "stateSource": resolved["stateSource"],
+        }
 
     actor, explicit_actor = _resolve_actor(args)
     mutating = (
@@ -500,6 +532,8 @@ async def run(args, *, commit_callbacks=None):
                 "version": __version__,
                 "home": str(runtime.home),
                 "stateDirectory": str(runtime.state),
+                "stateSource": runtime.state_source,
+                "configFile": str(runtime.config_file),
                 "binary": runtime.binary,
                 "runtimeDirectory": str(runtime.run),
                 "inboxChannelCount": len(tasks.inboxes.known_channels()),
@@ -631,10 +665,10 @@ def main(argv=None):
         for callback in commit_callbacks:
             callback()
         return status_code(result)
-    except (UsageFailure, ConsumerBusyError, MailUsageError, InboxUsageError) as error:
+    except (UsageFailure, ConsumerBusyError, MailUsageError, InboxUsageError, ConfigUsageError) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 2
-    except (RuntimeFailure, RpcError, TransportError, OSError, ValueError, TimeoutError) as error:
+    except (RuntimeFailure, ConfigError, RpcError, TransportError, OSError, ValueError, TimeoutError) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 1
     except KeyboardInterrupt:

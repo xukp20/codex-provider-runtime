@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.3.0-blue?style=flat-square" alt="Version 0.3.0" />
+  <img src="https://img.shields.io/badge/version-0.3.1-blue?style=flat-square" alt="Version 0.3.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude%20%7C%20Gemini-0f766e?style=flat-square" alt="Codex, Claude, Gemini" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -172,8 +172,18 @@ cpr --external --as Claude send --thread THREAD_ID \
 
 ## 存储与备份防膨胀
 
-Codex、Claude、Gemini 三端的全部持久化协作状态默认收敛到同一目录（`$CODEX_HOME/provider-runtime`，支持 `--state-dir` / `CPR_STATE_DIR` 覆盖），从而让系统备份一次完整存档、不在三端重复存三份：
+Codex、Claude、Gemini 三端的持久化协作状态收敛到同一共享目录，从而确保多收件人/广播交付具备单一事实源、不在各 Agent home 中重复拷贝三份：
 
+- **支持独立干净的自定义目录（零污染 Agent home）**：默认目录为 `$CODEX_HOME/provider-runtime`；若你不使用 Codex 或不希望污染任何 Agent home，只需配置一次中立共享目录，Codex / Claude / Gemini（包括 GUI 启动的进程）无需传参或配 `.bashrc` 即可自动对齐：
+  ```bash
+  # 一次配置持久化（写入 ~/.config/cpr/config.json，Windows 为 %APPDATA%\cpr\config.json）
+  cpr config set --state-dir ~/.local/share/agent-bus
+  cpr config show --format text
+
+  # 或在安装时直接指定自定义共享目录
+  python scripts/install.py --target both --external-home ~/.gemini/config --state-dir ~/.local/share/agent-bus
+  ```
+  路径解析优先级：`--state-dir` > `CPR_STATE_DIR` > 显式 `--home` > 用户配置（`~/.config/cpr/config.json`，支持 `CPR_CONFIG_FILE` 覆盖）> 默认 `$CODEX_HOME/provider-runtime`。启用自定义目录后，纯 Layer 2 命令不会创建或写入 `~/.codex`。
 - **文件数恒定 O(1)**：每个 `mail/<scope>/` 永远只有 **4 个文件**（`messages.jsonl`、`acks.jsonl`、`readers.json`、`.lock`）；每个 inbox 频道恒定 **3 个文件**。
 - **单条体积硬护栏**：`mail` 正文上限 **64 KiB**（整条 80 KiB），`inbox` 事件上限 **16 KiB**；长文档与日志统一放项目目录，仅通过 `--ref` 或 `--details-path` 传精确路径。
 - **临时门铃不进备份**：所有 `AF_UNIX` 门铃与服务 socket 均落在 `/tmp/cpr-<hash>/`。
@@ -240,6 +250,7 @@ codex-provider-runtime/
 │   ├── codex-provider-tasks/        # Codex -> Codex Layer 1 技能
 │   └── codex-delegation/            # Codex 原生子任务参考技能
 ├── src/codex_provider_runtime/
+│   ├── config.py                    # 中立持久化 stateDir 配置与优先级解析
 │   ├── mail.py                      # 单表分 scope 离线信箱
 │   ├── inbox.py                     # 追加写 inbox、AF_UNIX 门铃、位点、marker 匹配
 │   ├── gc.py                        # receipts / watches / inbox 安全垃圾回收
@@ -247,8 +258,9 @@ codex-provider-runtime/
 │   ├── transport.py                 # 原生 JSON-RPC WebSocket / Windows 代理传输
 │   ├── runtime.py                   # 默认 App 探测与额外 Provider 进程注册表
 │   ├── tasks.py                     # 线程操作、单次回复 watcher 与多路 wait_multi
-│   └── cli.py                       # 统一 CLI、--as 身份解析与 text/md 格式化
+│   └── cli.py                       # 统一 CLI、--as 身份解析、config 与 text/md 格式化
 └── tests/
+    ├── test_config.py               # 持久化配置、优先级与零污染单测
     ├── test_mail.py                 # 离线信箱、身份、体积护栏、格式化与 GC 单测
     ├── test_inbox_and_multi_wait.py # inbox 门铃、marker、位点与多路 wait 单测
     ├── test_tasks.py                # 幂等回执、标题查找与退出码单测

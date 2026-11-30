@@ -131,7 +131,9 @@ python scripts/run.py inbox ack --channel agy-coord --consumer agy-main --latest
 
 Ignored kinds (such as `progress` heartbeats when waiting with `--inbox-kind blocked`) remain persisted in the channel JSONL for audit via `inbox list` without waking the listener.
 
-## Offline pull-only mail and state GC
+## Offline pull-only mail, custom state directory, and state GC
+
+To configure a clean shared state directory outside agent homes across all local agents without repeating `--state-dir` or shell env vars, use `cpr config show`, `cpr config set --state-dir <DIR>`, or `cpr config unset --state-dir` (persisted in `~/.config/cpr/config.json` / `%APPDATA%\cpr\config.json`, overridable via `CPR_CONFIG_FILE`, or set during installation with `scripts/install.py --state-dir <DIR>`).
 
 For full details and examples of `cpr mail send|check|list|read|ack` (scoped single-table JSONL storage, per-reader broadcast acks, typo guards, `--notify-inbox` bridging, `--format text|md`) and `cpr gc` (safe cleanup of expired `receipts/` and `watches/` plus optional inbox trimming), see [messaging](messaging.md).
 

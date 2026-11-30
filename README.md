@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.3.0-blue?style=flat-square" alt="Version 0.3.0" />
+  <img src="https://img.shields.io/badge/version-0.3.1-blue?style=flat-square" alt="Version 0.3.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude%20%7C%20Gemini-0f766e?style=flat-square" alt="Codex, Claude, Gemini" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -174,8 +174,18 @@ cpr --external --as Claude send --thread THREAD_ID \
 
 ## Storage & Backup Hygiene
 
-All persistent state from Codex, Claude, and Gemini converges into one directory (`$CODEX_HOME/provider-runtime`, overridable via `--state-dir` / `CPR_STATE_DIR`) so system backups capture cross-agent history once without duplicating data across agent homes:
+All persistent state from Codex, Claude, and Gemini converges into one shared state directory so every agent sees the same bus without duplicating data across agent homes or splitting multi-recipient / broadcast deliveries.
 
+- **Clean custom state directory (optional)**: By default, state lives at `$CODEX_HOME/provider-runtime`. If you do not use Codex or want to keep agent homes completely clean, configure a neutral shared directory once — all agents (Codex, Claude, Gemini/AGY, including GUI apps) automatically align without passing flags or shell env vars:
+  ```bash
+  # Configure once (persisted in ~/.config/cpr/config.json, or %APPDATA%\cpr\config.json on Windows)
+  cpr config set --state-dir ~/.local/share/agent-bus
+  cpr config show --format text
+
+  # Or set it directly during installation
+  python scripts/install.py --target both --external-home ~/.gemini/config --state-dir ~/.local/share/agent-bus
+  ```
+  Resolution precedence: `--state-dir` > `CPR_STATE_DIR` > explicit `--home` > user config (`~/.config/cpr/config.json`, overridable via `CPR_CONFIG_FILE`) > default `$CODEX_HOME/provider-runtime`. When a custom state directory is configured, Layer 2 commands never create or write to `~/.codex`.
 - **Constant `O(1)` file counts**: `mail/<scope>/` always stays at **4 files** (`messages.jsonl`, `acks.jsonl`, `readers.json`, `.lock`); each inbox channel stays at **3 files**.
 - **Payload size guardrails**: `mail` body is capped at **64 KiB** (record 80 KiB) and `inbox` events at **16 KiB** — store large reports/logs in workspace files and pass paths via `--ref` or `--details-path`.
 - **Transient sockets excluded from backups**: `AF_UNIX` doorbells and server sockets live in `/tmp/cpr-<hash>/`.
@@ -248,6 +258,7 @@ codex-provider-runtime/
 │   ├── codex-provider-tasks/        # Codex -> Codex Layer 1 skill
 │   └── codex-delegation/            # Native Codex subagent reference
 ├── src/codex_provider_runtime/
+│   ├── config.py                    # Neutral persistent stateDir config & precedence resolver
 │   ├── mail.py                      # Single-table scoped offline mailbox
 │   ├── inbox.py                     # Append-only inbox, AF_UNIX doorbells, cursors, markers
 │   ├── gc.py                        # Safe receipt/watch/inbox garbage collector
@@ -255,8 +266,9 @@ codex-provider-runtime/
 │   ├── transport.py                 # Native JSON-RPC WebSocket / Windows proxy transport
 │   ├── runtime.py                   # App discovery & per-provider server registry
 │   ├── tasks.py                     # Thread operations, watchers, multiplexed wait_multi
-│   └── cli.py                       # Unified CLI, --as identity, text/md formatters
+│   └── cli.py                       # Unified CLI, --as identity, config, text/md formatters
 └── tests/
+    ├── test_config.py               # Persistent config, precedence & zero-pollution tests
     ├── test_mail.py                 # Mail, identity, size limits, formatting, GC tests
     ├── test_inbox_and_multi_wait.py # Inbox doorbells, markers, cursors, multi-wait tests
     ├── test_tasks.py                # Receipt idempotency, name lookup, exit code tests

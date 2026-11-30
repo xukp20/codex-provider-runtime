@@ -14,6 +14,7 @@ Resolve this skill's actual directory, following its installed symlink, then asc
 
 - Identify yourself symmetrically with `--as NAME` (or set `CPR_AGENT=NAME`; `--sender` is accepted as an alias, and conflicting values fail with exit `2`).
 - Isolate each project with `--scope PROJECT` (or `CPR_SCOPE=PROJECT`, default `default`). Check the `scope` and `storePath` echoed by `mail check` / `mail list` to avoid mismatched environments.
+- State directory defaults to `$CODEX_HOME/provider-runtime`; inspect or persist a custom shared directory outside agent homes with `config show` / `config set --state-dir DIR` / `config unset --state-dir` (precedence: `--state-dir` > `CPR_STATE_DIR` > `--home` > `~/.config/cpr/config.json` > default).
 
 ## Offline Mail Workflow
 

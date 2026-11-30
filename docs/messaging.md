@@ -15,7 +15,18 @@ It provides two orthogonal primitives:
 
 - **Identity**: pass `--as NAME` (globally or after `mail`/`inbox push`), or set `CPR_AGENT=NAME`. `--sender NAME` remains a backward-compatible alias. Precedence is `--as` > `--sender` > `CPR_AGENT`; conflicting explicit flags exit `2`.
 - **Scope**: isolate each project's mailbox with `--scope PROJECT` (or `CPR_SCOPE=PROJECT`, default `default`).
-- **State directory**: defaults to `$CODEX_HOME/provider-runtime` (typically `~/.codex/provider-runtime`), overridable via `--state-dir PATH` or `CPR_STATE_DIR`.
+- **State directory**: defaults to `$CODEX_HOME/provider-runtime`, overridable per command (`--state-dir PATH`), per environment (`CPR_STATE_DIR`), or persistently across all local agents via neutral user config (`~/.config/cpr/config.json`, or `%APPDATA%\cpr\config.json` on Windows; override path with `CPR_CONFIG_FILE`):
+  ```bash
+  # Inspect active state directory and source (read-only)
+  cpr config show --format text
+
+  # Persist a clean custom state directory shared by Codex, Claude, and Gemini
+  cpr config set --state-dir ~/.local/share/agent-bus
+
+  # Revert to default ($CODEX_HOME/provider-runtime)
+  cpr config unset --state-dir
+  ```
+  Precedence: `--state-dir` > `CPR_STATE_DIR` > explicit `--home` > user config `stateDir` > default `$CODEX_HOME/provider-runtime`.
 
 ## Offline Pull-Only Mail (`cpr mail`)
 

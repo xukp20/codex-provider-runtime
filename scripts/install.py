@@ -183,8 +183,87 @@ def write_build_meta(source, stage):
     (stage / "BUILD_META.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
-def install(source, codex_home, claude_home, target="both", python=sys.executable, skip_deps=False, external_homes=None):
+def default_config_path(explicit=None):
+    if explicit is not None:
+        raw = str(explicit).strip()
+        if not raw:
+            raise InstallError("--config-file must not be empty or whitespace")
+        return Path(raw).expanduser().resolve()
+    env_path = os.environ.get("CPR_CONFIG_FILE")
+    if env_path is not None:
+        if not env_path.strip():
+            raise InstallError("CPR_CONFIG_FILE must not be empty or whitespace")
+        return Path(env_path).expanduser().resolve()
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return (base / "cpr" / "config.json").expanduser().resolve()
+
+
+def validate_state_dir(raw):
+    text = str(raw).strip()
+    if not text:
+        raise InstallError("--state-dir must not be empty or whitespace")
+    resolved = Path(text).expanduser().resolve()
+    if resolved.exists() and not resolved.is_dir():
+        raise InstallError(f"--state-dir exists and is not a directory: {resolved}")
+    return resolved
+
+
+def load_existing_config(path):
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as error:
+        raise InstallError(f"Invalid CPR config file {path}: {error}") from error
+    if not isinstance(data, dict):
+        raise InstallError(f"Invalid CPR config file {path}: expected a JSON object")
+    return data
+
+
+def write_state_dir_config(resolved_state_dir, path):
+    data = load_existing_config(path)
+    data["stateDir"] = str(resolved_state_dir)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".new-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return path
+
+
+def install(
+    source,
+    codex_home,
+    claude_home,
+    target="both",
+    python=sys.executable,
+    skip_deps=False,
+    external_homes=None,
+    state_dir=None,
+    config_file=None,
+):
     source = Path(source).expanduser().resolve()
+    resolved_state_dir = None
+    target_config_path = None
+    if state_dir is not None:
+        resolved_state_dir = validate_state_dir(state_dir)
+        target_config_path = default_config_path(config_file)
+        load_existing_config(target_config_path)
     selected = []
     for kind, home in (("codex", codex_home), ("claude", claude_home)):
         if target not in (kind, "both"):
@@ -243,10 +322,18 @@ def install(source, codex_home, claude_home, target="both", python=sys.executabl
                     link = link_skill(item["home"], name, item["destination"] / "skills" / name)
                     if link is not None:
                         created_links.append(link)
-            return {"installed": [{"target": item["kind"], "path": str(item["destination"]),
-                      "backup": str(item["backup"]) if item["backup"] else None,
-                      "skills": list(item["skills"])} for item in selected],
-                    "dependencies": "skipped" if skip_deps else "vendored", "python": str(python)}
+            output = {
+                "installed": [{"target": item["kind"], "path": str(item["destination"]),
+                               "backup": str(item["backup"]) if item["backup"] else None,
+                               "skills": list(item["skills"])} for item in selected],
+                "dependencies": "skipped" if skip_deps else "vendored",
+                "python": str(python),
+            }
+            if resolved_state_dir is not None and target_config_path is not None:
+                written = write_state_dir_config(resolved_state_dir, target_config_path)
+                output["stateDir"] = str(resolved_state_dir)
+                output["configFile"] = str(written)
+            return output
         except BaseException:
             for link in reversed(created_links):
                 remove_link(link)
@@ -271,9 +358,21 @@ def main(argv=None):
     parser.add_argument("--target", choices=("codex", "claude", "both", "external"), default="both")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--skip-deps", action="store_true", help="Skip vendoring; tests or externally supplied dependency environments only")
+    parser.add_argument("--state-dir", help="Persist a custom shared state directory into user CPR config (outside agent homes)")
+    parser.add_argument("--config-file", type=Path, help="Override CPR config file path used with --state-dir")
     args = parser.parse_args(argv)
     try:
-        result = install(args.source, args.codex_home, args.claude_home, args.target, args.python, args.skip_deps, args.external_home)
+        result = install(
+            args.source,
+            args.codex_home,
+            args.claude_home,
+            args.target,
+            args.python,
+            args.skip_deps,
+            args.external_home,
+            state_dir=args.state_dir,
+            config_file=args.config_file,
+        )
         print(json.dumps(result, indent=2))
         return 0
     except (InstallError, OSError, ValueError) as error:

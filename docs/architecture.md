@@ -33,10 +33,13 @@
 
 ## Storage & Backup Layout
 
-By default, all persistent state across Codex, Claude, and Gemini converges into a single directory (`$CODEX_HOME/provider-runtime`, overridable with `--state-dir` / `CPR_STATE_DIR`) so host backup jobs archive every agent's collaboration history once without duplicating data across agent homes:
+By default, all persistent state across Codex, Claude, and Gemini converges into a single shared state directory (`$CODEX_HOME/provider-runtime`). Users who want to keep agent homes completely clean (or who do not use Codex) can persist a neutral directory once via `cpr config set --state-dir <DIR>` or `install.py --state-dir <DIR>`:
+
+- **State directory precedence**: `--state-dir` > `CPR_STATE_DIR` > explicit `--home` > neutral user config (`~/.config/cpr/config.json`, `%APPDATA%\cpr\config.json` on Windows, or `CPR_CONFIG_FILE`) > default `$CODEX_HOME/provider-runtime`.
+- **Doorbell alignment**: when using a custom state directory (`cli`, `env`, or `config`), transient sockets in `/tmp/cpr-<hash>/` are keyed by `stateDir` rather than `CODEX_HOME`, so all local agents share the same doorbell directory even if their `CODEX_HOME` differs or does not exist.
 
 ```text
-$CODEX_HOME/provider-runtime/      # Persistent state (included in CODEX_HOME backups)
+<state_dir>/                       # Default: $CODEX_HOME/provider-runtime (or configured custom dir)
 ├── mail/<scope>/                  # Constant 4 files per project scope
 │   ├── messages.jsonl             #   Append-only canonical mail (m-<seq>)
 │   ├── acks.jsonl                 #   Append-only per-reader ack receipts

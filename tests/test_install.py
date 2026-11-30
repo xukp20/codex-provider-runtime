@@ -200,6 +200,37 @@ class InstallTests(unittest.TestCase):
         self.assertIn(str(stage / 'runtime-deps'), command)
         self.assertNotIn(secret, str(caught.exception))
 
+    def test_state_dir_option_writes_neutral_config_and_omitting_it_leaves_config_untouched(self):
+        cfg_file = self.root / 'neutral-cfg' / 'config.json'
+        custom_state = self.root / 'shared-bus'
+
+        # Without --state-dir, config file is not created
+        result_default = self.install(target='claude', config_file=cfg_file)
+        self.assertNotIn('stateDir', result_default)
+        self.assertFalse(cfg_file.exists())
+
+        # With --state-dir, config file is written atomically after install succeeds
+        result_custom = self.install(target='claude', state_dir=custom_state, config_file=cfg_file)
+        self.assertEqual(result_custom['stateDir'], str(custom_state.resolve()))
+        self.assertEqual(result_custom['configFile'], str(cfg_file.resolve()))
+        self.assertEqual(json.loads(cfg_file.read_text(encoding='utf-8')), {'stateDir': str(custom_state.resolve())})
+
+    def test_invalid_state_dir_or_failed_install_does_not_mutate_config(self):
+        cfg_file = self.root / 'neutral-cfg' / 'config.json'
+        not_a_dir = self.root / 'regular-file'
+        not_a_dir.write_text('x', encoding='utf-8')
+
+        with self.assertRaisesRegex(installer.InstallError, 'not a directory'):
+            self.install(target='claude', state_dir=not_a_dir, config_file=cfg_file)
+        self.assertFalse(self.destination(self.claude).exists())
+        self.assertFalse(cfg_file.exists())
+
+        # Rollback on link failure must not write config
+        with patch.object(installer, 'link_skill', side_effect=installer.InstallError('fixture link failure')):
+            with self.assertRaisesRegex(installer.InstallError, 'link failure'):
+                self.install(target='claude', state_dir=self.root / 'bus', config_file=cfg_file)
+        self.assertFalse(cfg_file.exists())
+
 
 if __name__ == '__main__':
     unittest.main()
