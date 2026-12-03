@@ -10,6 +10,7 @@ import time
 import psutil
 
 from .inbox import InboxStore
+from .presence import PresenceStore
 from .state import read_json
 
 
@@ -106,6 +107,8 @@ def run_gc(
     state_dir: Path,
     run_dir: Path,
     *,
+    bus_dir: Path | None = None,
+    shared_fs: bool = False,
     max_age_days: float = 14.0,
     trim_inbox_days: float | None = None,
     dry_run: bool = False,
@@ -235,11 +238,36 @@ def run_gc(
                     with suppress(OSError):
                         extra.unlink()
 
+    effective_bus_dir = bus_dir or state_dir
+
+    commits_removed = 0
+    commits_dir = state_dir / "commits"
+    if commits_dir.is_dir():
+        for path in sorted(commits_dir.iterdir()):
+            if not path.is_file():
+                continue
+            try:
+                if path.stat().st_mtime > cutoff:
+                    continue
+                bytes_freed += _file_size(path)
+                commits_removed += 1
+                if not dry_run:
+                    with suppress(OSError):
+                        path.unlink()
+            except OSError:
+                continue
+
+    presence_removed, presence_bytes = PresenceStore(effective_bus_dir, "gc", shared_fs=shared_fs).prune_stale(
+        max_age_seconds=max_age_days * 86400.0,
+        dry_run=dry_run,
+    )
+    bytes_freed += presence_bytes
+
     inbox_trimmed_events = 0
     inbox_channels_trimmed = 0
     if trim_inbox_days is not None:
         inbox_cutoff = current_time - trim_inbox_days * 86400.0
-        store = InboxStore(state_dir, run_dir)
+        store = InboxStore(effective_bus_dir, run_dir, shared_fs=shared_fs)
         for channel in store.known_channels():
             res = store.trim_before(channel, inbox_cutoff, dry_run=dry_run)
             if res["removedEvents"] > 0:
@@ -249,11 +277,14 @@ def run_gc(
 
     return {
         "stateDir": str(state_dir),
+        "busDir": str(effective_bus_dir),
         "dryRun": dry_run,
         "maxAgeDays": max_age_days,
         "trimInboxDays": trim_inbox_days,
         "receiptsFilesRemoved": receipts_removed,
         "watchesFilesRemoved": watches_removed,
+        "commitsFilesRemoved": commits_removed,
+        "presenceFilesRemoved": presence_removed,
         "inboxChannelsTrimmed": inbox_channels_trimmed,
         "inboxEventsTrimmed": inbox_trimmed_events,
         "bytesFreed": bytes_freed,

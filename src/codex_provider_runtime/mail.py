@@ -210,8 +210,9 @@ def format_mail_read_md(data: dict) -> str:
 class MailStore:
     """Single-table scoped mailbox (messages.jsonl + acks.jsonl + readers.json + .lock)."""
 
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, *, shared_fs: bool = False):
         self.state_dir = state_dir
+        self.shared_fs = bool(shared_fs)
         self.root = state_dir / "mail"
 
     def scope_dir(self, scope: str | None) -> Path:
@@ -308,7 +309,7 @@ class MailStore:
         if reader in self._load_readers(scope):
             return
         private_dir(self.scope_dir(scope))
-        async with locked(self.lock_path(scope), timeout=30):
+        async with locked(self.lock_path(scope), timeout=30, shared_fs=self.shared_fs):
             known = self._load_readers(scope)
             if reader not in known:
                 known.add(reader)
@@ -353,7 +354,7 @@ class MailStore:
         sdir = self.scope_dir(resolved_scope)
         private_dir(sdir)
         deduplicated = False
-        async with locked(self.lock_path(resolved_scope), timeout=30):
+        async with locked(self.lock_path(resolved_scope), timeout=30, shared_fs=self.shared_fs):
             messages = self._load_messages(resolved_scope)
             acks = self._load_acks(resolved_scope)
             registered = self._load_readers(resolved_scope)
@@ -687,7 +688,7 @@ class MailStore:
         cleaned_note = (note or "").strip() or None
         sdir = self.scope_dir(resolved_scope)
         private_dir(sdir)
-        async with locked(self.lock_path(resolved_scope), timeout=30):
+        async with locked(self.lock_path(resolved_scope), timeout=30, shared_fs=self.shared_fs):
             messages = self._load_messages(resolved_scope)
             ack_index = self._ack_index(self._load_acks(resolved_scope))
             registered = self._load_readers(resolved_scope)

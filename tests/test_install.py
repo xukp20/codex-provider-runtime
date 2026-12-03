@@ -62,7 +62,7 @@ class InstallTests(unittest.TestCase):
             destination = self.destination(home)
             self.assertTrue(destination.is_dir())
             self.assertFalse(destination.is_symlink())
-            self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['architecture.md', 'messaging.md', 'usage.md'])
+            self.assertEqual(sorted(p.name for p in (destination / 'docs').iterdir()), ['architecture.md', 'messaging.md', 'multi-node.md', 'usage.md'])
             for excluded in ['.git', '.venv', 'experiments', 'tests', 'src/codex_provider_runtime/__pycache__']:
                 self.assertFalse((destination / excluded).exists())
             self.assertEqual((home / 'config.toml').read_text(), 'fixture = "preserve"\n')

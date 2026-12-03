@@ -39,23 +39,28 @@ By default, all persistent state across Codex, Claude, and Gemini converges into
 - **Doorbell alignment**: when using a custom state directory (`cli`, `env`, or `config`), transient sockets in `/tmp/cpr-<hash>/` are keyed by `stateDir` rather than `CODEX_HOME`, so all local agents share the same doorbell directory even if their `CODEX_HOME` differs or does not exist.
 
 ```text
-<state_dir>/                       # Default: $CODEX_HOME/provider-runtime (or configured custom dir)
+<state_dir>/                       # Node-local default: $CODEX_HOME/provider-runtime (or custom stateDir)
+├── contexts/                      # Saved custom context-window limits (Layer 1, node-local)
+├── initial/                       # Unstarted thread settings before turn 1 (Layer 1, node-local)
+├── receipts/                      # Idempotency receipts (prune with `cpr gc`)
+├── commits/                       # Two-phase remote wait commit tokens (prune with `cpr gc`)
+└── watches/                       # --reply-to watcher logs (prune with `cpr gc`)
+
+<bus_dir>/                         # Equals <state_dir> on single-machine; optionally shared on CephFS/NFSv4
 ├── mail/<scope>/                  # Constant 4 files per project scope
 │   ├── messages.jsonl             #   Append-only canonical mail (m-<seq>)
 │   ├── acks.jsonl                 #   Append-only per-reader ack receipts
 │   ├── readers.json               #   Known participant identities in scope
-│   └── .lock                      #   Scope-wide FileLock
+│   └── .lock                      #   Scope-wide FileLock (fcntl.lockf on shared bus)
 ├── inboxes/                       # Constant 3 files per channel
 │   ├── <ch_hash>.jsonl            #   Append-only event log (<= 16 KiB/event)
 │   ├── <ch_hash>.meta.json        #   Monotonic high-watermark lastSeq
 │   └── <ch_hash>.lock             #   Channel FileLock
-├── cursors/                       # Constant 2 files per consumer
-│   ├── <consumer_hash>.json       #   Inbox & thread watermarks + sticky state
-│   └── <consumer_hash>.lock       #   Cursor FileLock
-├── contexts/                      # Saved custom context-window limits
-├── initial/                       # Unstarted thread settings before turn 1
-├── receipts/                      # Idempotency receipts (prune with `cpr gc`)
-└── watches/                       # --reply-to watcher logs (prune with `cpr gc`)
+├── presence/                      # Daemon-free opportunistic instance presence (armed/recent/stale)
+│   └── <instance_hash>.json       #   Written on wait arm/disarm and commands (0 heartbeat thread)
+└── cursors/                       # Constant 2 files per consumer (+ bus lease when shared)
+    ├── <consumer_hash>.json       #   Inbox & thread watermarks + sticky state
+    └── <consumer_hash>.lock       #   Cursor FileLock
 
 /tmp/cpr-<hash>/                   # Transient local sockets (excluded from backups)
 ├── ibx-<ch8>-<pid>-<rand>.sock    # Active AF_UNIX DGRAM inbox doorbells
@@ -71,3 +76,4 @@ By default, all persistent state across Codex, Claude, and Gemini converges into
 4. **No auto-approval of unknown reverse requests**: unknown Codex server-to-client requests remain unanswered and surface as `waitingForInput`.
 5. **Explicit external attribution**: `--external` mutations require explicit `--as` or `--sender` attribution and prefix outbound Codex messages with origin metadata.
 6. **Flush-before-commit cursors**: multi-target `wait` flushes stdout before committing consumer cursor advancement, preventing event loss if stdout is broken.
+7. **Zero-daemon multi-node boundaries**: optional multi-machine transport runs exclusively over existing OpenSSH configuration via UTF-8 `stdin`/`stdout` JSON-RPC envelopes (`cpr rpc`) with two-phase `peek` + `commit` remote waits, epoch-aware leases, `delivery_unknown` (exit `7`) on uncertain SSH transport loss, and strict isolation of `$CODEX_HOME` per host. See [docs/multi-node.md](multi-node.md).

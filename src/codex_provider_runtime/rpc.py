@@ -1,0 +1,1039 @@
+"""Transport-agnostic JSON-RPC envelope (stdin/stdout) and zero-daemon SSH transport."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import uuid
+
+from . import __version__
+from .config import ConfigUsageError, default_config_path
+from .inbox import ConsumerBusyError, InboxUsageError
+from .mail import MailUsageError
+from .nodes import NodeRegistry, NodeSpec
+from .runtime import Runtime, RuntimeFailure
+from .state import FileLock, atomic_json, detect_network_fs, key, private_dir, read_json
+from .tasks import Tasks, TERMINAL, select_name
+from .transport import RpcError, TransportError
+
+
+PROTO_VERSION = 1
+DEFAULT_REMOTE_CPR_POSIX = "cpr"
+DEFAULT_REMOTE_CPR_WINDOWS = "cpr"
+
+
+class DeliveryUnknownError(RuntimeError):
+    """Mutating remote RPC lost transport mid-flight; caller may safely retry with the same requestId."""
+
+    def __init__(self, message: str, *, node: str, request_id: str | None = None, detail: str | None = None):
+        super().__init__(message)
+        self.node = node
+        self.request_id = request_id
+        self.detail = detail
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "status": "delivery_unknown",
+            "error": str(self),
+            "errorType": "DeliveryUnknownError",
+            "node": self.node,
+            "retryable": True,
+        }
+        if self.request_id:
+            out["requestId"] = self.request_id
+        if self.detail:
+            out["detail"] = self.detail
+        return out
+
+
+class RemoteRpcError(RuntimeFailure):
+    """Structured error returned from a remote CPR node."""
+
+    def __init__(self, message: str, *, exit_code: int = 1, error_type: str = "RemoteRpcError", node: str | None = None):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.error_type = error_type
+        self.node = node
+
+
+def _format_remote_command(spec: NodeSpec) -> str:
+    """Format the fixed bootstrap command `<remote_cpr> rpc` safely for POSIX or Windows remote shells.
+
+    No user payloads or untrusted arguments ever appear on this command line; all
+    parameters travel inside the UTF-8 JSON envelope on stdin.
+    """
+    is_win = spec.remote_os == "windows"
+    if isinstance(spec.remote_cpr, list):
+        tokens = [*spec.remote_cpr, "rpc"]
+    elif isinstance(spec.remote_cpr, str) and spec.remote_cpr.strip():
+        raw = spec.remote_cpr.strip()
+        if raw.endswith(" rpc") or raw == "rpc":
+            return raw
+        if is_win:
+            return f"{raw} rpc"
+        tokens = [*shlex.split(raw), "rpc"]
+    else:
+        tokens = [DEFAULT_REMOTE_CPR_WINDOWS if is_win else DEFAULT_REMOTE_CPR_POSIX, "rpc"]
+
+    if is_win:
+        return subprocess.list2cmdline(tokens)
+    return " ".join(shlex.quote(tok) for tok in tokens)
+
+
+def _control_path_for(target: str) -> str:
+    base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
+    ctrl_dir = private_dir(base / f"cpr-ssh-{os.getuid() if hasattr(os, 'getuid') else 'u'}")
+    # Keep Unix ControlPath short (<104 bytes on macOS).
+    return str(ctrl_dir / f"cm-{key(target)[:12]}.sock")
+
+
+def build_ssh_argv(spec: NodeSpec, *, connect_timeout: int = 15, multiplex: bool | None = None) -> list[str]:
+    """Build a safe OpenSSH argv list (no shell=True, no insecure host-key bypass)."""
+    argv = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={int(connect_timeout)}",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    use_mux = (sys.platform != "win32") if multiplex is None else (multiplex and sys.platform != "win32")
+    if spec.ssh_multiplex is not None:
+        use_mux = bool(spec.ssh_multiplex) and sys.platform != "win32"
+    if use_mux:
+        argv.extend([
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPersist=60s",
+            "-o", f"ControlPath={_control_path_for(spec.target)}",
+        ])
+    for opt in spec.ssh_options:
+        argv.extend(["-o", opt])
+    argv.extend(["--", spec.target, _format_remote_command(spec)])
+    return argv
+
+
+class SshTransport:
+    """Zero-daemon OpenSSH transport carrying JSON-RPC envelopes over stdin/stdout."""
+
+    def __init__(self, spec: NodeSpec):
+        self.spec = spec
+
+    def _build_envelope(
+        self,
+        op: str,
+        args: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        sender: str | None = None,
+        origin_node: str | None = None,
+        external: bool = False,
+        exit_on_stdin_eof: bool = False,
+    ) -> dict[str, Any]:
+        env_args = dict(args)
+        if self.spec.codex_home and "home" not in env_args:
+            env_args["home"] = self.spec.codex_home
+        if self.spec.state_dir and "stateDir" not in env_args:
+            env_args["stateDir"] = self.spec.state_dir
+        if self.spec.bus_dir and "busDir" not in env_args:
+            env_args["busDir"] = self.spec.bus_dir
+        return {
+            "protoVersion": PROTO_VERSION,
+            "op": op,
+            "args": env_args,
+            "requestId": request_id,
+            "sender": sender,
+            "originNode": origin_node,
+            "external": bool(external),
+            "exitOnStdinEof": bool(exit_on_stdin_eof),
+        }
+
+    def _parse_response(self, stdout_bytes: bytes, stderr_bytes: bytes, returncode: int, *, mutating: bool, request_id: str | None) -> dict[str, Any]:
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        if stdout_text:
+            # Take the last non-empty JSON line in case login banners leaked noise.
+            for line in reversed(stdout_text.splitlines()):
+                candidate = line.strip()
+                if not candidate.startswith("{"):
+                    continue
+                try:
+                    payload = json.loads(candidate)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(payload, dict) and "ok" in payload:
+                    if payload.get("ok"):
+                        return payload.get("result") or {}
+                    err_msg = payload.get("error") or f"Remote error on node '{self.spec.name}'"
+                    raise RemoteRpcError(
+                        err_msg,
+                        exit_code=int(payload.get("exitCode") or 1),
+                        error_type=str(payload.get("errorType") or "RemoteRpcError"),
+                        node=self.spec.name,
+                    )
+        if returncode == 255:
+            detail = stderr_text[-500:] if stderr_text else "SSH transport disconnected (exit 255)"
+            if mutating:
+                raise DeliveryUnknownError(
+                    f"SSH transport lost during mutating call on node '{self.spec.name}'; "
+                    f"inspect remote state or retry with the same requestId",
+                    node=self.spec.name,
+                    request_id=request_id,
+                    detail=detail,
+                )
+            raise TransportError(f"SSH connection to node '{self.spec.name}' ({self.spec.target}) failed: {detail}")
+        detail = stderr_text[-500:] or stdout_text[-500:] or f"exit code {returncode}"
+        raise RemoteRpcError(
+            f"Remote node '{self.spec.name}' returned invalid RPC response: {detail}",
+            exit_code=1,
+            node=self.spec.name,
+        )
+
+    async def call(
+        self,
+        op: str,
+        args: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        sender: str | None = None,
+        origin_node: str | None = None,
+        external: bool = False,
+        mutating: bool = False,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        envelope = self._build_envelope(
+            op,
+            args,
+            request_id=request_id,
+            sender=sender,
+            origin_node=origin_node,
+            external=external,
+            exit_on_stdin_eof=False,
+        )
+        argv = build_ssh_argv(self.spec)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        wire = (json.dumps(envelope, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(wire), timeout=timeout)
+        except asyncio.TimeoutError as error:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if mutating:
+                raise DeliveryUnknownError(
+                    f"Timed out waiting for mutating call '{op}' on node '{self.spec.name}'",
+                    node=self.spec.name,
+                    request_id=request_id,
+                ) from error
+            raise TransportError(f"RPC '{op}' timed out on node '{self.spec.name}'") from error
+        return self._parse_response(
+            stdout_bytes,
+            stderr_bytes,
+            int(proc.returncode or 0),
+            mutating=mutating,
+            request_id=request_id,
+        )
+
+    async def call_wait(
+        self,
+        args: dict[str, Any],
+        *,
+        sender: str | None = None,
+        origin_node: str | None = None,
+        external: bool = False,
+        cancel_event: asyncio.Event | None = None,
+        timeout: float = 3600.0,
+    ) -> dict[str, Any]:
+        """Run a remote peek-only wait keeping stdin open until result or cancellation."""
+        envelope = self._build_envelope(
+            "wait",
+            args,
+            sender=sender,
+            origin_node=origin_node,
+            external=external,
+            exit_on_stdin_eof=True,
+        )
+        argv = build_ssh_argv(self.spec)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        wire = (json.dumps(envelope, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(wire)
+        await proc.stdin.drain()
+
+        async def _close_remote():
+            with suppress(Exception):
+                proc.stdin.close()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.5)
+            except asyncio.TimeoutError:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                with suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+
+        async def _read_streams() -> tuple[bytes, bytes]:
+            out_b, err_b = await asyncio.gather(proc.stdout.read(), proc.stderr.read())
+            await proc.wait()
+            return out_b, err_b
+
+        read_task = asyncio.create_task(_read_streams())
+        cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+        try:
+            wait_set = {read_task} | ({cancel_task} if cancel_task is not None else set())
+            done, pending = await asyncio.wait(
+                wait_set,
+                timeout=max(timeout + 15.0, 30.0) if timeout else None,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task is not None and cancel_task in done and read_task not in done:
+                await _close_remote()
+                read_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await read_task
+                return {"status": "cancelled", "events": []}
+            if read_task not in done:
+                await _close_remote()
+                read_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await read_task
+                return {"status": "timeout", "events": []}
+            stdout_bytes, stderr_bytes = read_task.result()
+            return self._parse_response(
+                stdout_bytes,
+                stderr_bytes,
+                int(proc.returncode or 0),
+                mutating=False,
+                request_id=None,
+            )
+        except asyncio.CancelledError:
+            await _close_remote()
+            read_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await read_task
+            raise
+        finally:
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_task
+
+
+def _start_stdin_eof_watcher(loop: asyncio.AbstractEventLoop, cancel_event: asyncio.Event) -> None:
+    """Cross-platform (Linux/macOS/Windows) stdin EOF monitor using one tiny daemon thread."""
+    def _watch():
+        try:
+            while True:
+                chunk = sys.stdin.buffer.read(1)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+        loop.call_soon_threadsafe(cancel_event.set)
+
+    thread = threading.Thread(target=_watch, name="cpr-stdin-eof", daemon=True)
+    thread.start()
+
+
+async def build_local_inventory(runtime: Runtime, tasks: Tasks) -> dict[str, Any]:
+    """Assemble a unified 4-layer inventory for the local node without a registry daemon."""
+    servers: list[dict[str, Any]] = []
+    threads: list[dict[str, Any]] = []
+    codex_error: str | None = None
+    try:
+        servers = await runtime.status()
+    except Exception as error:
+        codex_error = str(error)
+    try:
+        threads = await tasks.list()
+    except Exception as error:
+        if codex_error is None:
+            codex_error = str(error)
+    out: dict[str, Any] = {
+        "ok": True,
+        "node": runtime.node_id,
+        "bus": runtime.bus_name,
+        "sharedBus": runtime.shared_bus,
+        "os": "windows" if os.name == "nt" else sys.platform,
+        "version": __version__,
+        "servers": servers,
+        "threads": threads,
+        "presence": tasks.presence.list_instances(),
+        "inboxChannels": tasks.inboxes.known_channels(),
+        "mailScopes": tasks.mail.list_scopes(),
+    }
+    if codex_error:
+        out["codexWarning"] = codex_error
+    return out
+
+
+async def dispatch_rpc_request(
+    envelope: dict[str, Any],
+    *,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Execute a single validated RPC envelope locally on the receiving node."""
+    proto = envelope.get("protoVersion")
+    if proto != PROTO_VERSION:
+        raise RuntimeFailure(
+            f"Unsupported RPC protoVersion {proto}; this node supports version {PROTO_VERSION}"
+        )
+    op = str(envelope.get("op") or "").strip()
+    args = envelope.get("args") or {}
+    if not isinstance(args, dict):
+        raise ConfigUsageError("RPC args must be a JSON object")
+    request_id = envelope.get("requestId") or str(uuid.uuid4())
+    sender = envelope.get("sender")
+    external = bool(envelope.get("external"))
+
+    needs_binary = op in {
+        "list", "find", "create", "fork", "resume", "send", "read", "interrupt",
+        "server.status", "server.ensure", "server.stop",
+    } or (op == "wait" and bool(args.get("thread") or args.get("name")))
+
+    runtime = Runtime(
+        args.get("home"),
+        args.get("binary"),
+        args.get("appSocket"),
+        state_dir=args.get("stateDir"),
+        bus_dir=args.get("busDir"),
+        require_binary=needs_binary,
+    )
+    tasks = Tasks(runtime)
+
+    if op == "ping":
+        return {
+            "protoVersion": PROTO_VERSION,
+            "version": __version__,
+            "node": runtime.node_id,
+            "bus": runtime.bus_name,
+            "sharedBus": runtime.shared_bus,
+            "os": "windows" if os.name == "nt" else sys.platform,
+            "serverTime": time.time(),
+            "codexHome": str(runtime.home),
+            "codexHomeNetworkFs": detect_network_fs(runtime.home),
+            "stateDir": str(runtime.state),
+            "stateDirNetworkFs": detect_network_fs(runtime.state),
+            "busDir": str(runtime.bus_dir),
+            "busDirNetworkFs": detect_network_fs(runtime.bus_dir),
+        }
+
+    if op == "bus.probe":
+        probe_token = str(args.get("token") or uuid.uuid4().hex[:12])
+        probe_dir = private_dir(runtime.bus_dir / ".bus-probe")
+        lock_file = probe_dir / "probe.lock"
+        probe_file = probe_dir / f"{probe_token}.json"
+        if args.get("mode") == "write":
+            with FileLock(lock_file, timeout=10, shared_fs=runtime.shared_bus):
+                atomic_json(probe_file, {
+                    "token": probe_token,
+                    "node": runtime.node_id,
+                    "ts": time.time(),
+                })
+            return {"written": True, "token": probe_token, "busDir": str(runtime.bus_dir)}
+        if args.get("mode") == "read":
+            with FileLock(lock_file, timeout=10, shared_fs=runtime.shared_bus):
+                found = read_json(probe_file)
+            if args.get("cleanup") and probe_file.exists():
+                with suppress(OSError):
+                    probe_file.unlink()
+            return {"found": isinstance(found, dict), "record": found, "busDir": str(runtime.bus_dir)}
+        raise ConfigUsageError("bus.probe requires mode 'write' or 'read'")
+
+    if op == "inventory":
+        return await build_local_inventory(runtime, tasks)
+
+    if op == "doctor":
+        rows = await runtime.status()
+        codex_net_fs = detect_network_fs(runtime.home)
+        state_net_fs = detect_network_fs(runtime.state)
+        out = {
+            "version": __version__,
+            "node": runtime.node_id,
+            "bus": runtime.bus_name,
+            "sharedBus": runtime.shared_bus,
+            "home": str(runtime.home),
+            "stateDirectory": str(runtime.state),
+            "busDirectory": str(runtime.bus_dir),
+            "stateSource": runtime.state_source,
+            "configFile": str(runtime.config_file),
+            "binary": runtime.binary,
+            "runtimeDirectory": str(runtime.run),
+            "inboxChannelCount": len(tasks.inboxes.known_channels()),
+            "mailScopes": tasks.mail.list_scopes(),
+            "servers": rows,
+        }
+        warnings: list[str] = []
+        if codex_net_fs:
+            warnings.append(
+                f"CODEX_HOME ({runtime.home}) is on network filesystem '{codex_net_fs}'; "
+                f"never share CODEX_HOME across concurrent hosts"
+            )
+        if state_net_fs and not runtime.shared_bus:
+            warnings.append(
+                f"stateDir ({runtime.state}) is on network filesystem '{state_net_fs}'; "
+                f"keep Layer 1 stateDir node-local and configure busDir separately for shared Layer 2"
+            )
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    if op == "server.status":
+        rows = await runtime.status()
+        if args.get("provider"):
+            rows = [r for r in rows if r["provider"] == args["provider"]]
+        return {"node": runtime.node_id, "servers": rows}
+
+    if op == "server.ensure":
+        provider = args["provider"]
+        return await tasks.mutate(request_id, {"op": op, "provider": provider}, lambda: _ensure_server(runtime, provider))
+
+    if op == "server.stop":
+        provider = args["provider"]
+        return await tasks.mutate(request_id, {"op": op, "provider": provider}, lambda: runtime.stop(provider))
+
+    if op == "list":
+        rows = await tasks.list(args.get("provider"), bool(args.get("archived")))
+        if args.get("name"):
+            needle = str(args["name"]).casefold()
+            rows = [r for r in rows if needle in (r.get("name") or "").casefold()]
+        return {"node": runtime.node_id, "threads": rows}
+
+    if op == "find":
+        rows = await tasks.list(args.get("provider"), bool(args.get("archived")))
+        return {"node": runtime.node_id, "thread": select_name(rows, str(args["name"]))}
+
+    if op == "read":
+        row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
+        return {"node": runtime.node_id, "thread": await tasks.read(row)}
+
+    if op == "interrupt":
+        row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
+        return await tasks.mutate(
+            request_id,
+            {"op": op, "thread": row["id"], "turn": args.get("turn")},
+            lambda: tasks.interrupt(row, args.get("turn")),
+        )
+
+    if op in {"create", "fork", "resume", "send"}:
+        if external and not sender:
+            raise RuntimeFailure("External writes require --as or --sender attribution")
+        body = args.get("message")
+        if external and body is not None:
+            body = f"[From {sender}, an external agent, via codex-provider-runtime.]\n\n" + body
+        context = {}
+        if args.get("contextWindow") is not None:
+            context["model_context_window"] = int(args["contextWindow"])
+        if args.get("autoCompactTokenLimit") is not None:
+            context["model_auto_compact_token_limit"] = int(args["autoCompactTokenLimit"])
+
+        result: dict[str, Any] = {}
+        if op in {"create", "fork"}:
+            source = await tasks.resolve(args.get("thread"), args.get("name")) if op == "fork" else None
+            result = await tasks.mutate(
+                request_id,
+                {"op": op, "args": args, "actor": sender},
+                lambda: tasks.create(
+                    provider=args.get("provider"),
+                    source=source,
+                    title=args.get("title"),
+                    cwd=args.get("cwd"),
+                    model=args.get("model"),
+                    effort=args.get("effort"),
+                    context=context,
+                ),
+            )
+            row = {"id": result["threadId"], "modelProvider": result["provider"]}
+        else:
+            row = await tasks.resolve(args.get("thread"), args.get("name"), args.get("provider"))
+            if op == "resume":
+                result = await tasks.mutate(
+                    request_id,
+                    {"op": op, "thread": row["id"], "args": args, "actor": sender},
+                    lambda: tasks.resume(row, model=args.get("model"), effort=args.get("effort"), context=context),
+                )
+
+        if body is not None:
+            send_id = request_id if op == "send" else request_id + ":send"
+            receipt = await tasks.mutate(
+                send_id,
+                {
+                    "command": "send",
+                    "thread": row["id"],
+                    "body": body,
+                    "mode": args.get("mode", "followup"),
+                    "model": args.get("model"),
+                    "effort": args.get("effort"),
+                },
+                lambda: tasks.send(
+                    row,
+                    body,
+                    mode=args.get("mode", "followup"),
+                    model=args.get("model"),
+                    effort=args.get("effort"),
+                    message_id=send_id,
+                    consumer=args.get("consumer"),
+                ),
+            )
+            result = {**result, **receipt}
+            if args.get("wait"):
+                result.update(await tasks.wait(row, receipt["turnId"], float(args.get("timeout", 3600))))
+        result["node"] = runtime.node_id
+        return result
+
+    if op == "commit":
+        token = str(args.get("token") or "")
+        return await tasks.cursors.apply_commit(runtime.state, token)
+
+    if op == "wait":
+        thread_ids = list(args.get("thread") or [])
+        names = list(args.get("name") or [])
+        inboxes = list(args.get("inbox") or [])
+        rows = []
+        for tid in thread_ids:
+            rows.append(await tasks.resolve(thread=tid, provider=args.get("provider")))
+        for title in names:
+            rows.append(await tasks.resolve(name=title, provider=args.get("provider")))
+        res = await tasks.wait_multi(
+            rows,
+            inboxes=inboxes,
+            inbox_kinds=list(args.get("inboxKind") or []),
+            markers=list(args.get("wakeOnMarker") or []),
+            marker_mode=str(args.get("markerMatch") or "line"),
+            consumer=args.get("consumer"),
+            no_advance=bool(args.get("noAdvance")),
+            peek_only=bool(args.get("peek", True)),
+            lease_epoch=args.get("leaseEpoch"),
+            cancel_event=cancel_event,
+            actor=sender,
+            timeout=float(args.get("timeout", 3600)),
+            idle_timeout=float(args.get("idleTimeout", 0)),
+        )
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "inbox.push":
+        if external and not sender:
+            raise RuntimeFailure("External writes require --as or --sender attribution")
+        tasks.presence.touch(sender, channels=[args["channel"]], armed=False)
+        push_desc = {
+            "command": "inbox.push",
+            "channel": args["channel"],
+            "kind": args["kind"],
+            "summary": args["summary"],
+            "sender": sender,
+            "thread": args.get("thread"),
+            "phase": args.get("phase"),
+            "detailsPath": args.get("detailsPath"),
+            "payload": args.get("payload"),
+        }
+        res = await tasks.mutate(
+            request_id,
+            push_desc,
+            lambda: tasks.inboxes.push(
+                args["channel"],
+                kind=args["kind"],
+                summary=args["summary"],
+                sender=sender,
+                thread_id=args.get("thread"),
+                phase=args.get("phase"),
+                details_path=args.get("detailsPath"),
+                payload=args.get("payload"),
+                request_id=request_id,
+            ),
+        )
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "inbox.list":
+        cursor_seq = None
+        after_seq = 0
+        consumer = args.get("consumer")
+        if consumer:
+            cursor_data = tasks.cursors.load(consumer)
+            cursor_seq = int((cursor_data["inboxes"].get(args["channel"]) or {}).get("lastSeq") or 0)
+            if args.get("unreadOnly"):
+                after_seq = cursor_seq
+        messages, high_seq = tasks.inboxes.read(
+            args["channel"],
+            after_seq=after_seq,
+            kinds=args.get("kind") or None,
+            limit=args.get("limit"),
+        )
+        return {
+            "node": runtime.node_id,
+            "channel": args["channel"],
+            "lastSeq": high_seq,
+            "cursorSeq": cursor_seq,
+            "messages": messages,
+        }
+
+    if op == "inbox.ack":
+        seq = tasks.inboxes.latest_seq(args["channel"]) if args.get("latest") else int(args["seq"])
+        res = await tasks.cursors.ack_inbox(args["consumer"], args["channel"], seq)
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "mail.send":
+        if not sender:
+            raise ConfigUsageError("mail.send requires sender identity")
+        tasks.presence.touch(sender, armed=False)
+        res = await tasks.mail.send(
+            scope=args.get("scope"),
+            sender=sender,
+            to=args.get("to") or None,
+            broadcast=bool(args.get("broadcast")),
+            allow_new=bool(args.get("allowNew")),
+            priority=str(args.get("priority") or "normal"),
+            subject=args.get("subject"),
+            body=args.get("body"),
+            refs=args.get("refs") or None,
+            in_reply_to=args.get("inReplyTo"),
+            reply_all=bool(args.get("replyAll")),
+            request_id=request_id,
+            notify_inbox=args.get("notifyInbox"),
+            inbox_store=tasks.inboxes if args.get("notifyInbox") else None,
+        )
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "mail.check":
+        if not sender:
+            raise ConfigUsageError("mail.check requires reader identity")
+        tasks.presence.touch(sender, armed=False)
+        res = await tasks.mail.check(scope=args.get("scope"), reader=sender, limit=int(args.get("limit", 20)))
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "mail.list":
+        if not sender:
+            raise ConfigUsageError("mail.list requires reader identity")
+        tasks.presence.touch(sender, armed=False)
+        res = await tasks.mail.list_mail(
+            scope=args.get("scope"),
+            reader=sender,
+            state=str(args.get("state") or "unread"),
+            priority=args.get("priority"),
+            broadcast_only=bool(args.get("broadcastOnly")),
+            limit=int(args.get("limit", 20)),
+        )
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "mail.read":
+        res = tasks.mail.read_mail(scope=args.get("scope"), mail_id=args["mailId"])
+        res["node"] = runtime.node_id
+        return res
+
+    if op == "mail.ack":
+        if not sender:
+            raise ConfigUsageError("mail.ack requires reader identity")
+        tasks.presence.touch(sender, armed=False)
+        res = await tasks.mail.ack(
+            scope=args.get("scope"),
+            reader=sender,
+            mail_id=args.get("mailId"),
+            through_seq=args.get("throughSeq"),
+            broadcast_only=bool(args.get("broadcastOnly")),
+            note=args.get("note"),
+        )
+        res["node"] = runtime.node_id
+        return res
+
+    raise ConfigUsageError(f"Unsupported RPC op: {op}")
+
+
+async def _ensure_server(runtime: Runtime, provider: str) -> dict[str, Any]:
+    return asdict(await runtime.endpoint(provider))
+
+
+async def run_rpc_stdio() -> int:
+    """Entrypoint for `cpr rpc`: read one UTF-8 JSON line from stdin, write one JSON response to stdout."""
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            with suppress(Exception):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+    raw_line = sys.stdin.buffer.readline()
+    if not raw_line:
+        print(json.dumps({"ok": False, "error": "Empty RPC request on stdin", "errorType": "ConfigUsageError", "exitCode": 2}), flush=True)
+        return 2
+    try:
+        envelope = json.loads(raw_line.decode("utf-8"))
+        if not isinstance(envelope, dict):
+            raise ConfigUsageError("RPC request must be a JSON object")
+    except Exception as error:
+        print(json.dumps({"ok": False, "error": f"Invalid RPC JSON: {error}", "errorType": "ConfigUsageError", "exitCode": 2}), flush=True)
+        return 2
+
+    cancel_event: asyncio.Event | None = None
+    if envelope.get("exitOnStdinEof"):
+        cancel_event = asyncio.Event()
+        _start_stdin_eof_watcher(asyncio.get_running_loop(), cancel_event)
+
+    try:
+        result = await dispatch_rpc_request(envelope, cancel_event=cancel_event)
+        print(json.dumps({"ok": True, "protoVersion": PROTO_VERSION, "result": result}, ensure_ascii=True), flush=True)
+        return 0
+    except (ConfigUsageError, ConsumerBusyError, MailUsageError, InboxUsageError) as error:
+        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 2}, ensure_ascii=True), flush=True)
+        return 2
+    except Exception as error:
+        print(json.dumps({"ok": False, "error": str(error), "errorType": type(error).__name__, "exitCode": 1}, ensure_ascii=True), flush=True)
+        return 1
+
+
+async def wait_across_nodes(
+    *,
+    registry: NodeRegistry,
+    local_tasks: Tasks | None,
+    local_rows: list[dict],
+    local_inboxes: list[str],
+    remote_targets: dict[str, dict[str, list[str]]],
+    inbox_kinds: list[str],
+    markers: list[str],
+    marker_mode: str,
+    consumer: str | None,
+    no_advance: bool,
+    timeout: float,
+    idle_timeout: float,
+    sender: str | None,
+    external: bool,
+    commit_callbacks: list | None,
+) -> dict[str, Any]:
+    """Multiplex local + N remote peek-only waits; flush stdout before committing the winning cursor."""
+    cancel_event = asyncio.Event()
+    lease_epoch = int(time.time() * 1000)
+    remote_consumer = registry.qualify_sender(consumer) if consumer else None
+    qualified_sender = registry.qualify_sender(sender) if sender else None
+
+    async def _run_local() -> tuple[str, dict[str, Any], list]:
+        assert local_tasks is not None
+        local_commits: list = []
+        res = await local_tasks.wait_multi(
+            local_rows,
+            inboxes=local_inboxes,
+            inbox_kinds=inbox_kinds,
+            markers=markers,
+            marker_mode=marker_mode,
+            consumer=consumer,
+            no_advance=no_advance,
+            lease_epoch=lease_epoch if consumer else None,
+            cancel_event=cancel_event,
+            actor=sender,
+            timeout=timeout,
+            idle_timeout=idle_timeout,
+            commit_callbacks=local_commits,
+        )
+        return registry.local_node_id, res, local_commits
+
+    async def _run_remote(node_name: str, spec: NodeSpec, buckets: dict[str, list[str]]) -> tuple[str, dict[str, Any], list]:
+        transport = SshTransport(spec)
+        res = await transport.call_wait(
+            {
+                "thread": buckets["threads"],
+                "name": buckets["names"],
+                "inbox": buckets["inboxes"],
+                "inboxKind": inbox_kinds,
+                "wakeOnMarker": markers,
+                "markerMatch": marker_mode,
+                "consumer": remote_consumer,
+                "noAdvance": no_advance,
+                "peek": True,
+                "leaseEpoch": lease_epoch if remote_consumer else None,
+                "timeout": timeout,
+                "idleTimeout": idle_timeout,
+            },
+            sender=qualified_sender,
+            origin_node=registry.local_node_id,
+            external=external,
+            cancel_event=cancel_event,
+            timeout=timeout,
+        )
+        remote_commits: list = []
+        token = res.get("commitToken")
+        if token and not no_advance:
+            def _commit_remote():
+                # Run after local stdout flush (at-least-once + event-id dedup).
+                with suppress(Exception):
+                    asyncio.run(
+                        transport.call(
+                            "commit",
+                            {"token": token},
+                            sender=qualified_sender,
+                            origin_node=registry.local_node_id,
+                            timeout=15.0,
+                        )
+                    )
+            remote_commits.append(_commit_remote)
+        return node_name, res, remote_commits
+
+    coro_tasks: list[asyncio.Task] = []
+    if local_rows or local_inboxes:
+        coro_tasks.append(asyncio.create_task(_run_local(), name="wait-node-local"))
+    for node_name, buckets in remote_targets.items():
+        spec = registry.get(node_name)
+        coro_tasks.append(asyncio.create_task(_run_remote(node_name, spec, buckets), name=f"wait-node-{node_name}"))
+
+    winner: tuple[str, dict[str, Any], list] | None = None
+    pending: set[asyncio.Task] = set(coro_tasks)
+    errors: list[dict[str, Any]] = []
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                exc = task.exception()
+                if exc is not None:
+                    errors.append({"task": task.get_name(), "error": str(exc)})
+                    continue
+                node_name, res, commits = task.result()
+                if res.get("status") == "events" and res.get("events"):
+                    winner = (node_name, res, commits)
+                    cancel_event.set()
+                    break
+            if winner is not None:
+                break
+    finally:
+        cancel_event.set()
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
+    if winner is not None:
+        node_name, res, commits = winner
+        tagged_events = [{**ev, "node": ev.get("node") or node_name} for ev in res.get("events") or []]
+        if commit_callbacks is not None:
+            commit_callbacks.extend(commits)
+        else:
+            for cb in commits:
+                cb()
+        out = {
+            "status": "events",
+            "worst": res.get("worst", "info"),
+            "node": node_name,
+            "events": tagged_events,
+            "threads": res.get("threads") or {},
+            "cursor": {
+                "consumer": consumer,
+                "advanced": bool(consumer and not no_advance),
+                "twoPhaseCommit": node_name != registry.local_node_id,
+            },
+        }
+        if errors:
+            out["nodeErrors"] = errors
+        return out
+
+    if errors and not coro_tasks:
+        raise TransportError(errors[0]["error"])
+    out = {
+        "status": "timeout",
+        "worst": "info",
+        "events": [],
+        "threads": {},
+        "cursor": {"consumer": consumer, "advanced": False},
+    }
+    if errors:
+        out["nodeErrors"] = errors
+    return out
+
+
+async def probe_node(registry: NodeRegistry, spec: NodeSpec, *, probe_bus: bool = False) -> dict[str, Any]:
+    """Run SSH + RPC handshake, clock skew, CODEX_HOME check, and optional two-node bus lock probe."""
+    t0 = time.time()
+    transport = SshTransport(spec)
+    try:
+        ping = await transport.call("ping", {}, origin_node=registry.local_node_id, timeout=20.0)
+    except Exception as error:
+        return {
+            "node": spec.name,
+            "target": spec.target,
+            "ok": False,
+            "error": str(error),
+        }
+    t1 = time.time()
+    rtt_ms = round((t1 - t0) * 1000.0, 1)
+    mid = (t0 + t1) / 2.0
+    skew_s = round(float(ping.get("serverTime", mid)) - mid, 2)
+    warnings: list[str] = []
+    if abs(skew_s) > 30.0:
+        warnings.append(f"Clock skew between local and '{spec.name}' is {skew_s}s (>30s); presence TTL may drift")
+    if ping.get("codexHomeNetworkFs"):
+        warnings.append(
+            f"Remote CODEX_HOME ({ping.get('codexHome')}) is on network filesystem '{ping['codexHomeNetworkFs']}'; "
+            f"do not share CODEX_HOME across hosts"
+        )
+    out: dict[str, Any] = {
+        "node": spec.name,
+        "target": spec.target,
+        "ok": True,
+        "rttMs": rtt_ms,
+        "clockSkewSeconds": skew_s,
+        "protoVersion": ping.get("protoVersion"),
+        "version": ping.get("version"),
+        "remoteNodeId": ping.get("node"),
+        "remoteOs": ping.get("os"),
+        "remoteBus": ping.get("bus"),
+        "sameBusAsLocal": registry.is_same_bus(spec),
+        "codexHome": ping.get("codexHome"),
+        "busDir": ping.get("busDir"),
+    }
+    if probe_bus:
+        local_rt = Runtime(require_binary=False)
+        if not registry.is_same_bus(spec):
+            out["busProbe"] = {
+                "ok": False,
+                "reason": "Local node and target node do not share a configured bus name",
+            }
+        else:
+            tok = f"probe-{uuid.uuid4().hex[:10]}"
+            try:
+                await transport.call("bus.probe", {"mode": "write", "token": tok}, origin_node=registry.local_node_id, timeout=15.0)
+                probe_path = local_rt.bus_dir / ".bus-probe" / f"{tok}.json"
+                lock_path = local_rt.bus_dir / ".bus-probe" / "probe.lock"
+                with FileLock(lock_path, timeout=10, shared_fs=True):
+                    local_seen = read_json(probe_path)
+                # Reverse probe: write locally, read remotely + clean up.
+                tok2 = f"probe-{uuid.uuid4().hex[:10]}"
+                probe_path2 = local_rt.bus_dir / ".bus-probe" / f"{tok2}.json"
+                with FileLock(lock_path, timeout=10, shared_fs=True):
+                    atomic_json(probe_path2, {"token": tok2, "node": local_rt.node_id, "ts": time.time()})
+                remote_seen = await transport.call(
+                    "bus.probe",
+                    {"mode": "read", "token": tok2, "cleanup": True},
+                    origin_node=registry.local_node_id,
+                    timeout=15.0,
+                )
+                with suppress(OSError):
+                    probe_path.unlink(missing_ok=True)
+                out["busProbe"] = {
+                    "ok": bool(isinstance(local_seen, dict) and remote_seen.get("found")),
+                    "remoteToLocalVisible": isinstance(local_seen, dict),
+                    "localToRemoteVisible": bool(remote_seen.get("found")),
+                    "localBusDir": str(local_rt.bus_dir),
+                    "remoteBusDir": ping.get("busDir"),
+                }
+            except Exception as error:
+                out["busProbe"] = {"ok": False, "error": str(error)}
+    if warnings:
+        out["warnings"] = warnings
+    return out

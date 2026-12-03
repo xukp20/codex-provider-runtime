@@ -35,6 +35,7 @@ FILES = (
     "docs/usage.md",
     "docs/messaging.md",
     "docs/architecture.md",
+    "docs/multi-node.md",
     "scripts/run.py",
     "scripts/install.py",
 )

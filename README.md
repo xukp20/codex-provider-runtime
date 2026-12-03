@@ -2,14 +2,14 @@
 
 # `codex-provider-runtime` (`cpr`)
 
-**A symmetric local multi-agent collaboration bus (`mail` + `inbox` doorbells) and provider-isolated native Codex task runtime.**
+**A symmetric local & multi-node agent collaboration bus (`mail` + `inbox` doorbells) and provider-isolated native Codex task runtime.**
 
 <p>
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.3.1-blue?style=flat-square" alt="Version 0.3.1" />
+  <img src="https://img.shields.io/badge/version-0.4.0-blue?style=flat-square" alt="Version 0.4.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude%20%7C%20Gemini-0f766e?style=flat-square" alt="Codex, Claude, Gemini" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -20,6 +20,7 @@
   <a href="#why-this-exists">Why This Exists</a> ·
   <a href="#the-4-skills--how-they-fit-together">4 Skills</a> ·
   <a href="#under-the-hood">Under the Hood</a> ·
+  <a href="#multi-node--cross-os-extension-optional">Multi-Node</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#install">Install</a> ·
   <a href="#safety-boundaries">Safety</a> ·
@@ -91,6 +92,22 @@ This repository ships **4 focused skills** cleanly separated by role and layer. 
 - **Constant O(1) storage & neutral state directory**: Each `mail/<scope>/` always contains exactly **4 files** (`messages.jsonl`, `acks.jsonl`, `readers.json`, `.lock`). Payloads are capped (`64 KiB` mail body, `16 KiB` inbox event; large artifacts pass via `--ref` / `--details-path`). Persist a clean neutral shared directory via `cpr config set --state-dir` so pure Layer 2 usage never creates or touches `~/.codex`.
 
 See [docs/architecture.md](docs/architecture.md) and [docs/messaging.md](docs/messaging.md) for the full design.
+
+---
+
+## Multi-Node & Cross-OS Extension (Optional)
+
+<p align="center">
+  <img src="assets/diagrams/en/multi-node-topology.png" alt="Multi-Node & Cross-OS Topology: 4-Layer Entity Model, Zero-Daemon SSH JSON-RPC, and Optional Shared Bus" width="100%" />
+</p>
+
+Single-machine usage stays **100% unchanged** (omit `--node` for local work). When collaborating across machines or heterogeneous **Linux / macOS / Windows** hosts, opt into multi-node mode with **zero persistent broker daemons and zero open listening ports**:
+
+- **Four-layer orthogonal model**: cleanly separates **Machine (`node`)**, **Codex Provider Server (`provider`)**, **Agent Harness (`harness`)**, and **Session vs Logical Address**. Run `cpr node inventory --node all --format text` to locate remote Codex threads, providers, channels, and daemon-free `presence` (`armed` / `recent` / `stale`) across hosts.
+- **Object ownership + automatic routing**: Layer 1 (Codex threads) always belongs to a `node` over SSH; Layer 2 (`mail` / `inbox` / `presence`) belongs to a `bus` — nodes sharing a declared CephFS/NFSv4 `busDir` read/write directly (POSIX `fcntl` locking + hybrid wake), while non-shared or cross-OS nodes route transparently over UTF-8 SSH JSON-RPC envelopes (zero remote shell interpolation; Windows automatically skips `ControlMaster`).
+- **Two-phase cross-node multiplexed `wait`**: remote waits run in `peek` mode returning a `commitToken`; the local caller flushes `stdout` first, commits the winning cursor (`at-least-once` + event ID dedup), and cancels sibling waits immediately via cross-platform `stdin` EOF. Uncertain SSH disconnects (`exit 255`) on writes return `delivery_unknown` (exit `7`) for safe retry with the same `--request-id`.
+
+See [docs/multi-node.md](docs/multi-node.md) for setup, asymmetric topologies (laptops need no local `sshd`), shared-FS guardrails, and security boundaries.
 
 ---
 
@@ -216,12 +233,14 @@ python -I -B ~/.codex/tool-sources/codex-provider-runtime/scripts/run.py doctor
 - [docs/architecture.md](docs/architecture.md): Dual-layer architecture, storage layout, and safety boundaries
 - [docs/messaging.md](docs/messaging.md): Layer 2 reference (`mail`, `inbox`, `wait --inbox`, `gc`, `config`)
 - [docs/usage.md](docs/usage.md): Full Layer 1 + Layer 2 CLI reference (thread lifecycle, send modes, `--reply-to`, multiplexed `wait`)
+- [docs/multi-node.md](docs/multi-node.md): Multi-node SSH, heterogeneous Linux/macOS/Windows interop, and optional shared `busDir` guide
+- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ### Test Suite & Exit Codes
 
 ```bash
-# Run core unit, offline mail, live doorbell, multiplexed wait, and installer tests
-pytest -v tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py
+# Run core unit, offline mail, live doorbell, multiplexed wait, installer, and multi-node tests
+pytest -v tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py tests/test_multi_node.py
 
 # Run full suite including native Codex binary mock App Server integration tests
 CPR_TEST_BINARY=/path/to/codex pytest -v
@@ -234,6 +253,7 @@ CPR_TEST_BINARY=/path/to/codex pytest -v
 | `2` | Usage error, unseen recipient without `--new`, unauthorized ack, identity conflict, or duplicate `--consumer` lease |
 | `3` / `4` / `6` | Single-thread `wait` target is `failed` / `interrupted` / `waitingForInput` |
 | `5` | Wait timed out |
+| `7` | Cross-node write lost SSH transport (`delivery_unknown`); inspect or safely retry with the same `--request-id` |
 | `130` | Client interrupted (remote task may still be running) |
 
 ### Compatibility

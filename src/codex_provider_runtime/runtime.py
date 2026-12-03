@@ -74,8 +74,8 @@ class Endpoint:
 
 
 class Runtime:
-    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, require_binary: bool = True):
-        resolved = resolve_state_dir(home=home, state_dir=state_dir)
+    def __init__(self, home=None, binary=None, app_socket=None, *, state_dir=None, bus_dir=None, require_binary: bool = True):
+        resolved = resolve_state_dir(home=home, state_dir=state_dir, bus_dir=bus_dir)
         self.home = resolved["codexHome"]
         if require_binary:
             self.binary = discover_binary(binary)
@@ -89,9 +89,17 @@ class Runtime:
         self.config_file = resolved["configFile"]
         self.state = private_dir(resolved["effectiveStateDir"])
         self.custom_state = str(self.state) if resolved["usingCustomState"] else None
+        self.bus_dir = private_dir(resolved["effectiveBusDir"])
+        self.bus_source = resolved["busSource"]
+        self.bus_name = resolved["effectiveBus"]
+        self.shared_bus = bool(resolved["sharedBus"])
+        self.node_id = resolved["effectiveNodeId"]
+        self.nodes_config = resolved["nodes"]
         # Keep AF_UNIX paths short. This is transient machine-local state.
         base = Path(os.environ.get("CPR_RUNTIME_DIR") or tempfile.gettempdir())
-        run_seed = str(self.state) if resolved["usingCustomState"] else str(self.home)
+        run_seed = str(self.bus_dir) if self.bus_source in {"cli", "env", "config"} else (
+            str(self.state) if resolved["usingCustomState"] else str(self.home)
+        )
         self.run = private_dir(base/("cpr-"+key(run_seed+str(os.getuid() if hasattr(os, "getuid") else Path.home()))[:12]))
         private_socket_directory(self.run)
         self.config = self._read_config()
@@ -215,6 +223,8 @@ class Runtime:
         except (TransportError, RpcError, OSError):
             for path in self.run.glob("*.json"):
                 record = read_json(path)
+                if not isinstance(record, dict) or not record.get("provider") or not record.get("socket"):
+                    continue
                 ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
                 try:
                     return await self._probe(ep)
@@ -230,6 +240,8 @@ class Runtime:
             rows.append({"provider": self.default_provider, "socket": self.app_socket, "owned": False, "kind": "app", "reachable": False})
         for path in self.run.glob("*.json"):
             record = read_json(path)
+            if not isinstance(record, dict) or not record.get("provider") or not record.get("socket"):
+                continue
             ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
             try:
                 await self._probe(ep)

@@ -2,14 +2,14 @@
 
 # `codex-provider-runtime` (`cpr`)
 
-**对称式本地多 Agent 协作总线（离线 `mail` + 在线 `inbox` 门铃）与多 Provider 隔离的 Codex 原生任务运行时。**
+**对称式本地与多机异构 Agent 协作总线（离线 `mail` + 在线 `inbox` 门铃）与多 Provider 隔离的 Codex 原生任务运行时。**
 
 <p>
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.3.1-blue?style=flat-square" alt="Version 0.3.1" />
+  <img src="https://img.shields.io/badge/version-0.4.0-blue?style=flat-square" alt="Version 0.4.0" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude%20%7C%20Gemini-0f766e?style=flat-square" alt="Codex, Claude, Gemini" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -20,6 +20,7 @@
   <a href="#解决什么问题">解决什么问题</a> ·
   <a href="#4-个-skill-分工与关系">4 个 Skill</a> ·
   <a href="#底层实现框架与唤醒机制">底层机制</a> ·
+  <a href="#多机与三端异构扩展可选">多机扩展</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#安装与技能分布">安装</a> ·
   <a href="#安全红线">安全红线</a> ·
@@ -91,6 +92,22 @@
 - **单表 4 文件与中立共享目录**：每个项目的 `mail/<scope>/` 永远只包含 `messages.jsonl`、`acks.jsonl`、`readers.json`、`.lock` 4 个文件；`mail` 正文限 64 KiB、`inbox` 事件限 16 KiB（大报告统一通过 `--ref` / `--details-path` 传路径）。通过 `cpr config set --state-dir` 可将状态收敛至任意中立目录，纯 Layer 2 使用**完全不创建或写入 `~/.codex`**。
 
 完整设计见 [docs/architecture.md](docs/architecture.md) 与 [docs/messaging.md](docs/messaging.md)。
+
+---
+
+## 多机与三端异构扩展（可选）
+
+<p align="center">
+  <img src="assets/diagrams/zh-CN/multi-node-topology.png" alt="多机与三端异构拓扑：四层对象模型、零守护进程 SSH JSON-RPC 与可选共享 Bus" width="100%" />
+</p>
+
+默认单机体验 100% 不变（省略 `--node` 即为本机）。当需要跨机器或跨 **Linux / macOS / Windows** 异构协作时，按需启用多机能力，依然保持**零常驻转发守护进程、零开放监听端口**：
+
+- **四层正交模型**：清晰区分 **运行机器 (`node`)**、**Codex 服务端 (`provider`)**、**Agent 类型 (`harness`)** 与 **会话实例 vs 逻辑地址**，通过 `cpr node inventory --node all --format text` 一键定位全集群对象与在线状态（无心跳线程的 `presence` 三级状态：`armed` / `recent` / `stale`）。
+- **对象归属 + 自动路由**：Layer 1（Codex 线程）永远归属具体 `node` 走 SSH；Layer 2（`mail` / `inbox` / `presence`）归属逻辑 `bus`——有可靠共享盘（CephFS / NFSv4）时自动直读写 `busDir`（POSIX `fcntl` 锁 + 混合唤醒），无共享盘或跨 OS 时统一走 SSH JSON-RPC 信封（强制 UTF-8、无远端 shell 拼接、Windows 自动跳过 `ControlMaster`）。
+- **两阶段跨机多路 `wait`**：远端 `wait` 以 `peek` 模式返回 `commitToken`，本地先 `flush stdout` 再发 `commit`（at-least-once + 事件 ID 去重），并通过跨平台 `stdin` EOF 监听在断连时即刻清理远端进程；SSH 断流（退出码 `255`）对写操作明确回报 `delivery_unknown`（退出码 `7`）以便按原 `requestId` 安全重试。
+
+详细配置、非对称网络（笔记本无需开 `sshd`）与安全边界见 [docs/multi-node.md](docs/multi-node.md)。
 
 ---
 
@@ -217,12 +234,14 @@ python -I -B ~/.codex/tool-sources/codex-provider-runtime/scripts/run.py doctor
 - [docs/architecture.md](docs/architecture.md)：双层架构、目录布局与安全边界
 - [docs/messaging.md](docs/messaging.md)：Layer 2 完整指南（`mail`、`inbox`、`wait --inbox`、`gc`、`config`）
 - [docs/usage.md](docs/usage.md)：Layer 1 + Layer 2 全量 CLI 手册（线程生命周期、发送模式、`--reply-to`、多路 `wait`）
+- [docs/multi-node.md](docs/multi-node.md)：多机 SSH、三端异构（Windows / macOS / Linux）与可选共享 `busDir` 配置指南
+- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
 
 ### 本地测试与退出码
 
 ```bash
-# 运行全部核心单测、离线邮箱、在线门铃、多路 wait 与安装测试
-pytest -v tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py
+# 运行全部核心单测、离线邮箱、在线门铃、多路 wait、安装与多机测试
+pytest -v tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py tests/test_multi_node.py
 
 # 运行完整套件（含原生 Codex 二进制 Mock App Server 端到端测试）
 CPR_TEST_BINARY=/path/to/codex pytest -v
@@ -235,6 +254,7 @@ CPR_TEST_BINARY=/path/to/codex pytest -v
 | `2` | 参数用法错误、未带 `--new` 的未知收件人、越权签收、身份冲突或重复 `--consumer` 租约冲突 |
 | `3` / `4` / `6` | 单线 `wait` 目标处于 `failed` / `interrupted` / `waitingForInput` |
 | `5` | 等待超时 |
+| `7` | 跨机写操作传输中断（`delivery_unknown`），可核验后使用同一 `--request-id` 安全重试 |
 | `130` | 客户端被中断（远端任务可能仍在运行） |
 
 ### 兼容性

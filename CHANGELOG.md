@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to `codex-provider-runtime` (`cpr`) are documented in this file.
+
+## [0.4.0] - 2026-12-03
+
+### Added
+- **Multi-Node & Heterogeneous Collaboration (Linux / macOS / Windows)**:
+  - Unified **4-Layer Entity Model** (`node` / `provider` / `harness` / `session vs logical address`) and **Object Ownership Router** (Layer 1 bound to `node`; Layer 2 bound to `bus` with automatic local-vs-SSH routing).
+  - Zero-daemon **JSON-RPC over SSH (`cpr rpc`)**: fixed bootstrap command + UTF-8 JSON envelope on `stdin`/`stdout` (immune to Windows `cmd.exe` / PowerShell / POSIX shell quoting differences and legacy codepages), POSIX `ControlMaster` auto-multiplexing (cleanly skipped on Windows `ssh.exe`), and strict SSH option security allowlist.
+  - **Two-phase cross-node multiplexed `wait`** (`peek` + `commit` token after stdout flush, explicit at-least-once semantics), cross-platform `stdin`-EOF disconnect cleanup, epoch-aware consumer lease preemption, and `delivery_unknown` (exit `7`) on uncertain SSH transport loss (`exit 255`).
+  - **Shared-FS Bus Mode** (`config set --bus-dir --bus --node-id`): separates shareable Layer 2 `busDir` from strictly node-local Layer 1 `stateDir`, enables POSIX `fcntl.lockf` (`F_SETLK`) + hybrid `AF_UNIX`/`stat()` wakeup, forbids shared `$CODEX_HOME` in `doctor`, and adds `node doctor --bus` two-node lock/visibility probe.
+  - **Daemon-free Presence & Discovery**: opportunistic `<busDir>/presence/<instance>.json` (`armed` / `recent` / `stale`) using cross-platform `psutil.boot_time()`, plus `cpr node add/list/remove/doctor/inventory` and read-only `--node all` fan-out.
+- **Repository, Docs & Release Packaging**:
+  - Added `docs/multi-node.md`, bilingual `multi-node-topology.png` architecture diagram, `CHANGELOG.md`, `CONTRIBUTING.md` / `CONTRIBUTING.zh-CN.md`, GitHub issue/release templates, and automated `.github/workflows/release-asset.yml` (publishes `.whl`, `.tar.gz` sdist, portable `.tar.gz`/`.zip` bundles, and `SHA256SUMS.txt`).
+
+## [0.3.1] - 2026-12-02
+
+### Added
+- Added MIT `LICENSE`, bilingual minimalist architecture diagrams (`assets/diagrams/{zh-CN,en}/`), and refined `README.md` / `README.zh-CN.md` highlighting Codex multi-provider isolation.
+- Anonymized example provider names in public documentation.
+
+## [0.3.0] - 2026-11-30
+
+### Added
+- Added `agent-mailbox` skill and Layer 2 universal local collaboration bus (`mail` offline single-table JSONL + per-reader acks, `inbox` + zero-polling `AF_UNIX DGRAM` doorbell `wait --inbox`).
+- Added neutral user-level `config set/show/unset --state-dir` (`~/.config/cpr/config.json`) and `cpr gc` maintenance.
+- Added multiplexed `wait` supporting repeatable `--thread`/`--name`/`--inbox`, `--wake-on-marker`, flush-before-commit consumer cursors, and single-owner consumer leases.
+
+## [0.2.0] - 2026-11-07
+
+### Added
+- Initial provider-isolated Codex task runtime (`codex-provider-tasks`, `codex-provider-external`, `codex-delegation`) over native WebSocket JSON-RPC Unix sockets with `--external` attribution guardrails and idempotent mutation receipts.

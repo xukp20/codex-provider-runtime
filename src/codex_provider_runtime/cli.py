@@ -1,4 +1,4 @@
-"""One CLI for local multi-agent messaging (inbox/mail) and provider-isolated Codex tasks."""
+"""One CLI for local & multi-node agent messaging (inbox/mail) and provider-isolated Codex tasks."""
 from __future__ import annotations
 
 import argparse
@@ -14,9 +14,13 @@ from . import __version__
 from .config import (
     ConfigError,
     ConfigUsageError,
+    clear_config_fields,
     clear_state_dir,
     format_config_text,
+    remove_node_config,
     resolve_state_dir,
+    save_config_fields,
+    save_node_config,
     save_state_dir,
 )
 from .gc import format_gc_text, run_gc
@@ -28,7 +32,18 @@ from .mail import (
     format_mail_list_text,
     format_mail_read_md,
 )
+from .nodes import NodeRegistry, format_inventory_text, format_node_list_text
+from .rpc import (
+    DeliveryUnknownError,
+    RemoteRpcError,
+    SshTransport,
+    build_local_inventory,
+    probe_node,
+    run_rpc_stdio,
+    wait_across_nodes,
+)
 from .runtime import Runtime, RuntimeFailure
+from .state import detect_network_fs
 from .tasks import Tasks, TERMINAL, run_watcher, select_name
 from .transport import RpcError, TransportError
 
@@ -39,10 +54,12 @@ class UsageFailure(RuntimeFailure):
 
 def parser():
     p = argparse.ArgumentParser(
-        description="Local multi-agent collaboration bus (inbox/mail) and provider-isolated Codex tasks"
+        description="Local & multi-node agent collaboration bus (inbox/mail) and provider-isolated Codex tasks"
     )
     p.add_argument("--home")
-    p.add_argument("--state-dir", help="Override persistent runtime state directory (or set CPR_STATE_DIR)")
+    p.add_argument("--state-dir", help="Override persistent node-local state directory (or set CPR_STATE_DIR)")
+    p.add_argument("--bus-dir", help="Override Layer 2 bus directory (or set CPR_BUS_DIR)")
+    p.add_argument("--node", help="Target node name (default: local; use 'all' for read-only discovery)")
     p.add_argument("--binary")
     p.add_argument("--app-socket")
     p.add_argument("--external", action="store_true")
@@ -126,8 +143,12 @@ def parser():
     q.add_argument("--marker-match", choices=["line", "substring"], default="line")
     q.add_argument("--consumer")
     q.add_argument("--no-advance", action="store_true")
+    q.add_argument("--peek", action="store_true", help="Return commitToken instead of advancing consumer cursor immediately")
     q.add_argument("--timeout", type=float, default=3600)
     q.add_argument("--idle-timeout", type=float, default=0)
+
+    commit_p = commands.add_parser("commit", help="Commit a staged two-phase wait cursor token")
+    commit_p.add_argument("--token", required=True)
 
     inbox = commands.add_parser("inbox").add_subparsers(dest="inbox_command", required=True)
     ipush = inbox.add_parser("push")
@@ -207,6 +228,33 @@ def parser():
     mack.add_argument("--broadcast-only", action="store_true")
     mack.add_argument("--note")
 
+    node_p = commands.add_parser("node").add_subparsers(dest="node_command", required=True)
+    nadd = node_p.add_parser("add")
+    nadd.add_argument("name", help="Logical node name (e.g. cpu05, win-pc)")
+    nadd.add_argument("--ssh", required=True, help="SSH host alias or user@host from ~/.ssh/config")
+    nadd.add_argument("--remote-cpr", help="Absolute command to invoke CPR on remote host (e.g. 'python3 /abs/run.py')")
+    nadd.add_argument("--remote-os", choices=["auto", "posix", "windows"], default="auto")
+    nadd.add_argument("--bus", help="Shared Layer 2 bus name (only when sharing CephFS/NFSv4 busDir)")
+    nadd.add_argument("--codex-home", help="Optional remote CODEX_HOME override (must be node-local)")
+    nadd.add_argument("--state-dir", dest="remote_state_dir", help="Optional remote Layer 1 stateDir override")
+    nadd.add_argument("--bus-dir", dest="remote_bus_dir", help="Optional remote Layer 2 busDir override")
+    nadd.add_argument("--ssh-option", dest="ssh_options", action="append", default=[], help="Safe OpenSSH -o Key=Value option")
+    nadd.add_argument("--no-multiplex", action="store_true", help="Disable OpenSSH ControlMaster multiplexing for this node")
+
+    nlist = node_p.add_parser("list")
+    nlist.add_argument("--format", choices=["json", "text"], default="json")
+
+    nrm = node_p.add_parser("remove")
+    nrm.add_argument("name")
+
+    ndoc = node_p.add_parser("doctor")
+    ndoc.add_argument("name", nargs="?", help="Optional specific node name (omit to check all configured nodes)")
+    ndoc.add_argument("--bus", action="store_true", help="Also run a two-node shared busDir lock/visibility probe")
+
+    ninv = node_p.add_parser("inventory")
+    ninv.add_argument("--node", dest="inv_node", help="Specific node name or 'all' (default: all if nodes exist, else local)")
+    ninv.add_argument("--format", choices=["json", "text"], default="json")
+
     gc_p = commands.add_parser("gc")
     gc_p.add_argument("--max-age-days", type=float, default=14.0)
     gc_p.add_argument("--trim-inbox-days", type=float, default=None)
@@ -217,9 +265,15 @@ def parser():
     cfg_show = cfg.add_parser("show")
     cfg_show.add_argument("--format", choices=["json", "text"], default="json")
     cfg_set = cfg.add_parser("set")
-    cfg_set.add_argument("--state-dir", dest="config_state_dir", required=True, help="Persistent custom state directory shared across agents")
+    cfg_set.add_argument("--state-dir", dest="config_state_dir", help="Persistent custom state directory")
+    cfg_set.add_argument("--bus-dir", dest="config_bus_dir", help="Persistent Layer 2 bus directory (shareable on CephFS/NFSv4)")
+    cfg_set.add_argument("--bus", dest="config_bus", help="Logical shared bus name")
+    cfg_set.add_argument("--node-id", dest="config_node_id", help="Explicit logical node ID for this host")
     cfg_unset = cfg.add_parser("unset")
-    cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", required=True, help="Remove configured stateDir and revert to default")
+    cfg_unset.add_argument("--state-dir", dest="unset_state_dir", action="store_true", help="Remove configured stateDir")
+    cfg_unset.add_argument("--bus-dir", dest="unset_bus_dir", action="store_true", help="Remove configured busDir")
+    cfg_unset.add_argument("--bus", dest="unset_bus", action="store_true", help="Remove configured bus name")
+    cfg_unset.add_argument("--node-id", dest="unset_node_id", action="store_true", help="Remove configured nodeId")
 
     q = commands.add_parser("reply")
     target(q)
@@ -228,12 +282,21 @@ def parser():
     q.add_argument("--wait", action="store_true")
     q.add_argument("--timeout", type=float, default=3600)
     mutation(q)
+    commands.add_parser("rpc", help=argparse.SUPPRESS)
     commands.add_parser("_watch", help=argparse.SUPPRESS).add_argument("path", type=Path)
     return p
 
 
 def status_code(result):
-    return {"failed": 3, "interrupted": 4, "timeout": 5, "waitingForInput": 6}.get(result.get("status"), 0)
+    if not isinstance(result, dict):
+        return 0
+    return {
+        "failed": 3,
+        "interrupted": 4,
+        "timeout": 5,
+        "waitingForInput": 6,
+        "delivery_unknown": 7,
+    }.get(result.get("status"), 0)
 
 
 def _install_meta():
@@ -297,27 +360,347 @@ def _render_output(args, result) -> str:
         return format_gc_text(result)
     if args.command == "config" and args.config_command == "show":
         return format_config_text(result)
+    if args.command == "node" and args.node_command == "list":
+        return format_node_list_text(result)
+    if args.command == "node" and args.node_command == "inventory":
+        return format_inventory_text(result)
     return json.dumps(result, ensure_ascii=True, indent=2)
+
+
+async def _run_node_command(args) -> dict:
+    if args.node_command == "add":
+        spec: dict = {
+            "transport": "ssh",
+            "target": args.ssh,
+            "remoteOs": args.remote_os,
+        }
+        if args.remote_cpr:
+            spec["remoteCpr"] = args.remote_cpr
+        if args.bus:
+            spec["bus"] = args.bus
+        if args.codex_home:
+            spec["codexHome"] = args.codex_home
+        if args.remote_state_dir:
+            spec["stateDir"] = args.remote_state_dir
+        if args.remote_bus_dir:
+            spec["busDir"] = args.remote_bus_dir
+        if args.ssh_options:
+            spec["sshOptions"] = args.ssh_options
+        if args.no_multiplex:
+            spec["sshMultiplex"] = False
+        return save_node_config(args.name, spec)
+
+    if args.node_command == "remove":
+        return remove_node_config(args.name)
+
+    registry = NodeRegistry.load(
+        home=args.home,
+        state_dir=getattr(args, "state_dir", None),
+        bus_dir=getattr(args, "bus_dir", None),
+    )
+
+    if args.node_command == "list":
+        rows = []
+        for spec in registry.list_nodes():
+            rows.append({**spec.to_public_dict(), "sameBusAsLocal": registry.is_same_bus(spec)})
+        return {
+            "localNodeId": registry.local_node_id,
+            "localBus": registry.local_bus,
+            "sharedBus": registry.shared_bus,
+            "nodes": rows,
+        }
+
+    if args.node_command == "doctor":
+        targets = [registry.get(args.name)] if args.name else registry.list_nodes()
+        if not targets:
+            return {"localNodeId": registry.local_node_id, "nodes": [], "message": "No remote nodes configured"}
+        results = await asyncio.gather(*(probe_node(registry, spec, probe_bus=args.bus) for spec in targets))
+        return {
+            "localNodeId": registry.local_node_id,
+            "localBus": registry.local_bus,
+            "sharedBus": registry.shared_bus,
+            "allOk": all(r.get("ok") for r in results),
+            "nodes": list(results),
+        }
+
+    # node inventory
+    target_arg = args.inv_node or getattr(args, "node", None)
+    if target_arg is None:
+        target_arg = "all" if registry.list_nodes() else "local"
+
+    async def _local_inv() -> dict:
+        rt = Runtime(
+            args.home,
+            args.binary,
+            args.app_socket,
+            state_dir=getattr(args, "state_dir", None),
+            bus_dir=getattr(args, "bus_dir", None),
+            require_binary=False,
+        )
+        return await build_local_inventory(rt, Tasks(rt))
+
+    async def _remote_inv(spec) -> dict:
+        try:
+            res = await SshTransport(spec).call("inventory", {}, origin_node=registry.local_node_id, timeout=30.0)
+            res["node"] = spec.name
+            return res
+        except Exception as error:
+            return {"node": spec.name, "ok": False, "error": str(error)}
+
+    if target_arg == "all":
+        coros = [_local_inv(), *(_remote_inv(spec) for spec in registry.list_nodes())]
+        return {"nodes": list(await asyncio.gather(*coros))}
+    if registry.is_local_name(target_arg):
+        return {"nodes": [await _local_inv()]}
+    spec = registry.get(target_arg)
+    return {"nodes": [await _remote_inv(spec)]}
+
+
+async def _dispatch_remote_command(args, registry: NodeRegistry, spec, *, actor: str | None, explicit_actor: str | None, body: str | None, request_id: str) -> dict:
+    command = args.command
+    transport = SshTransport(spec)
+    qualified_sender = registry.qualify_sender(explicit_actor if args.external else actor)
+    mutating = (
+        command in {"create", "fork", "resume", "send", "interrupt"}
+        or (command == "server" and args.server_command != "status")
+        or (command == "inbox" and args.inbox_command == "push")
+        or (command == "mail" and args.mail_command in {"send", "ack"})
+    )
+
+    if command == "doctor":
+        return await transport.call("doctor", {}, origin_node=registry.local_node_id, timeout=30.0)
+
+    if command == "server":
+        op = f"server.{args.server_command}"
+        rpc_args = {"provider": getattr(args, "provider", None)}
+        return await transport.call(
+            op, rpc_args, request_id=request_id, sender=qualified_sender,
+            origin_node=registry.local_node_id, external=args.external, mutating=mutating, timeout=60.0,
+        )
+
+    if command in {"list", "find"}:
+        rpc_args = {"provider": args.provider, "archived": args.archived, "name": getattr(args, "name", None)}
+        return await transport.call(command, rpc_args, origin_node=registry.local_node_id, timeout=45.0)
+
+    if command == "read":
+        rpc_args = {"thread": args.thread, "name": args.name, "provider": args.provider}
+        return await transport.call("read", rpc_args, origin_node=registry.local_node_id, timeout=45.0)
+
+    if command == "interrupt":
+        rpc_args = {"thread": args.thread, "name": args.name, "provider": args.provider, "turn": args.turn}
+        return await transport.call(
+            "interrupt", rpc_args, request_id=request_id, sender=qualified_sender,
+            origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=45.0,
+        )
+
+    if command in {"create", "fork", "resume", "send"}:
+        if getattr(args, "reply_to", None):
+            raise UsageFailure(
+                "Cross-node --reply-to is disabled by asymmetric safety rules; "
+                "use cross-node `wait` or have the remote task write to its own/shared bus"
+            )
+        rpc_args: dict = {
+            "provider": getattr(args, "provider", None),
+            "thread": getattr(args, "thread", None),
+            "name": getattr(args, "name", None),
+            "title": getattr(args, "title", None),
+            "cwd": getattr(args, "cwd", None),
+            "model": getattr(args, "model", None),
+            "effort": getattr(args, "effort", None),
+            "contextWindow": getattr(args, "context_window", None),
+            "autoCompactTokenLimit": getattr(args, "auto_compact_token_limit", None),
+            "mode": getattr(args, "mode", "followup"),
+            "message": body,
+            "wait": bool(getattr(args, "wait", False)),
+            "timeout": float(getattr(args, "timeout", 3600)),
+            "consumer": registry.qualify_sender(getattr(args, "consumer", None)) if getattr(args, "consumer", None) else None,
+        }
+        call_timeout = float(args.timeout) + 30.0 if getattr(args, "wait", False) else 60.0
+        return await transport.call(
+            command, rpc_args, request_id=request_id, sender=qualified_sender,
+            origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=call_timeout,
+        )
+
+    if command == "commit":
+        return await transport.call("commit", {"token": args.token}, origin_node=registry.local_node_id, timeout=30.0)
+
+    if command == "inbox":
+        if args.inbox_command == "push":
+            payload = None
+            if args.payload_json is not None:
+                try:
+                    payload = json.loads(args.payload_json)
+                except json.JSONDecodeError as error:
+                    raise UsageFailure(f"Invalid --payload-json: {error}") from error
+            elif args.payload_file is not None:
+                try:
+                    payload = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
+                except json.JSONDecodeError as error:
+                    raise UsageFailure(f"Invalid --payload-file JSON: {error}") from error
+            rpc_args = {
+                "channel": args.channel,
+                "kind": args.kind,
+                "summary": args.summary,
+                "thread": args.thread,
+                "phase": args.phase,
+                "detailsPath": args.details_path,
+                "payload": payload,
+            }
+            return await transport.call(
+                "inbox.push", rpc_args, request_id=request_id, sender=qualified_sender,
+                origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=30.0,
+            )
+        if args.inbox_command == "list":
+            rpc_args = {
+                "channel": args.channel,
+                "consumer": registry.qualify_sender(args.consumer) if args.consumer else None,
+                "unreadOnly": args.unread_only,
+                "kind": args.kind or [],
+                "limit": args.limit,
+            }
+            return await transport.call("inbox.list", rpc_args, origin_node=registry.local_node_id, timeout=30.0)
+        rpc_args = {
+            "channel": args.channel,
+            "consumer": registry.qualify_sender(args.consumer),
+            "seq": args.seq,
+            "latest": args.latest,
+        }
+        return await transport.call(
+            "inbox.ack", rpc_args, request_id=request_id, sender=qualified_sender,
+            origin_node=registry.local_node_id, mutating=True, timeout=30.0,
+        )
+
+    if command == "mail":
+        scope = _resolve_scope(args)
+        if args.mail_command == "send":
+            if not actor:
+                raise UsageFailure("mail send requires an identity via --as, --sender, or CPR_AGENT")
+            mail_body = args.body
+            if args.body_file:
+                mail_body = Path(args.body_file).read_text(encoding="utf-8")
+            rpc_args = {
+                "scope": scope,
+                "to": args.to or [],
+                "broadcast": args.broadcast,
+                "allowNew": args.allow_new,
+                "priority": args.priority,
+                "subject": args.subject,
+                "body": mail_body,
+                "refs": args.refs,
+                "inReplyTo": args.in_reply_to,
+                "replyAll": args.reply_all,
+                "notifyInbox": args.notify_inbox,
+            }
+            return await transport.call(
+                "mail.send", rpc_args, request_id=request_id, sender=qualified_sender,
+                origin_node=registry.local_node_id, external=args.external, mutating=True, timeout=30.0,
+            )
+        if args.mail_command == "check":
+            if not actor:
+                raise UsageFailure("mail check requires a reader identity via --as, --sender, or CPR_AGENT")
+            return await transport.call(
+                "mail.check", {"scope": scope, "limit": args.limit},
+                sender=actor, origin_node=registry.local_node_id, timeout=30.0,
+            )
+        if args.mail_command == "list":
+            if not actor:
+                raise UsageFailure("mail list requires a reader identity via --as, --sender, or CPR_AGENT")
+            return await transport.call(
+                "mail.list",
+                {
+                    "scope": scope,
+                    "state": args.mail_state,
+                    "priority": args.priority,
+                    "broadcastOnly": args.broadcast_only,
+                    "limit": args.limit,
+                },
+                sender=actor, origin_node=registry.local_node_id, timeout=30.0,
+            )
+        if args.mail_command == "read":
+            return await transport.call(
+                "mail.read", {"scope": scope, "mailId": args.mail_id},
+                origin_node=registry.local_node_id, timeout=30.0,
+            )
+        if not actor:
+            raise UsageFailure("mail ack requires a reader identity via --as, --sender, or CPR_AGENT")
+        return await transport.call(
+            "mail.ack",
+            {
+                "scope": scope,
+                "mailId": args.mail_id,
+                "throughSeq": args.through_seq,
+                "broadcastOnly": args.broadcast_only,
+                "note": args.note,
+            },
+            request_id=request_id, sender=actor,
+            origin_node=registry.local_node_id, mutating=True, timeout=30.0,
+        )
+
+    raise UsageFailure(f"Command '{command}' is not supported with remote --node '{spec.name}'")
 
 
 async def run(args, *, commit_callbacks=None):
     command = args.command
     if command == "_watch":
         return await run_watcher(args.path)
+    if command == "rpc":
+        raise SystemExit(await run_rpc_stdio())
 
     if command == "config":
         if args.config_command == "set":
-            return save_state_dir(args.config_state_dir)
+            if (
+                args.config_state_dir is not None
+                and args.config_bus_dir is None
+                and args.config_bus is None
+                and args.config_node_id is None
+            ):
+                return save_state_dir(args.config_state_dir)
+            return save_config_fields(
+                state_dir=args.config_state_dir,
+                bus_dir=args.config_bus_dir,
+                bus=args.config_bus,
+                node_id=args.config_node_id,
+            )
         if args.config_command == "unset":
-            return clear_state_dir()
-        resolved = resolve_state_dir(home=args.home, state_dir=args.state_dir, inspect_config=True)
-        return {
+            if (
+                args.unset_state_dir
+                and not args.unset_bus_dir
+                and not args.unset_bus
+                and not args.unset_node_id
+            ):
+                return clear_state_dir()
+            return clear_config_fields(
+                state_dir=args.unset_state_dir,
+                bus_dir=args.unset_bus_dir,
+                bus=args.unset_bus,
+                node_id=args.unset_node_id,
+            )
+        resolved = resolve_state_dir(
+            home=args.home,
+            state_dir=args.state_dir,
+            bus_dir=getattr(args, "bus_dir", None),
+            inspect_config=True,
+        )
+        out = {
             "configFile": str(resolved["configFile"]),
             "configExists": resolved["configExists"],
             "configuredStateDir": resolved["configuredStateDir"],
             "effectiveStateDir": str(resolved["effectiveStateDir"]),
             "stateSource": resolved["stateSource"],
+            "configuredBusDir": resolved["configuredBusDir"],
+            "effectiveBusDir": str(resolved["effectiveBusDir"]),
+            "busSource": resolved["busSource"],
+            "configuredBus": resolved["configuredBus"],
+            "effectiveBus": resolved["effectiveBus"],
+            "sharedBus": resolved["sharedBus"],
+            "configuredNodeId": resolved["configuredNodeId"],
+            "effectiveNodeId": resolved["effectiveNodeId"],
+            "nodeCount": len(resolved["nodes"]),
         }
+        return out
+
+    if command == "node":
+        return await _run_node_command(args)
 
     actor, explicit_actor = _resolve_actor(args)
     mutating = (
@@ -339,12 +722,69 @@ async def run(args, *, commit_callbacks=None):
     body = getattr(args, "message", None)
     if getattr(args, "message_file", None):
         body = Path(args.message_file).read_text(encoding="utf-8")
+    raw_body = body
     if args.external and body is not None:
         body = f"[From {explicit_actor}, an external agent, via codex-provider-runtime.]\n\n" + body
     if command in {"create", "fork", "resume"} and body is None and (args.wait or args.reply_to or args.consumer):
         raise RuntimeFailure("--wait/--reply-to/--consumer require a message")
     if command == "send" and args.mode == "queue" and (args.wait or args.reply_to):
         raise RuntimeFailure("Native queue has no turn ID yet; wait/read the resulting turn separately")
+
+    node_arg = getattr(args, "node", None)
+    if node_arg == "all" and command not in {"list", "find", "doctor"}:
+        raise UsageFailure("--node all is only supported for read-only discovery commands: list, find, doctor, node inventory")
+
+    # Fast check whether multi-node resolution is needed at all (preserves zero-overhead single-machine path).
+    registry: NodeRegistry | None = None
+    if node_arg is not None or (
+        command == "wait"
+        and any(":" in item for item in (*args.thread, *args.name, *args.inbox))
+    ):
+        registry = NodeRegistry.load(
+            home=args.home,
+            state_dir=getattr(args, "state_dir", None),
+            bus_dir=getattr(args, "bus_dir", None),
+        )
+
+    request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
+
+    # Multi-node read-only fan-out (`--node all`)
+    if node_arg == "all" and registry is not None:
+        async def _local_fanout():
+            local_args = argparse.Namespace(**{**vars(args), "node": None})
+            try:
+                res = await run(local_args, commit_callbacks=commit_callbacks)
+                return {"node": registry.local_node_id, "ok": True, **res}
+            except Exception as error:
+                return {"node": registry.local_node_id, "ok": False, "error": str(error)}
+
+        async def _remote_fanout(spec):
+            try:
+                res = await _dispatch_remote_command(
+                    args, registry, spec, actor=actor, explicit_actor=explicit_actor, body=raw_body, request_id=request_id
+                )
+                return {"node": spec.name, "ok": True, **res}
+            except Exception as error:
+                return {"node": spec.name, "ok": False, "error": str(error)}
+
+        per_node = list(await asyncio.gather(_local_fanout(), *(_remote_fanout(s) for s in registry.list_nodes())))
+        if command == "list":
+            merged_threads = []
+            for entry in per_node:
+                if entry.get("ok"):
+                    for row in entry.get("threads") or []:
+                        merged_threads.append({**row, "node": entry["node"]})
+            return {"nodes": per_node, "threads": merged_threads}
+        return {"nodes": per_node}
+
+    # Single remote node routing (non-wait commands)
+    if node_arg is not None and command != "wait" and registry is not None:
+        is_layer2 = command in {"mail", "inbox"}
+        remote_spec = registry.resolve_layer2(node_arg) if is_layer2 else registry.resolve_layer1(node_arg)
+        if remote_spec is not None:
+            return await _dispatch_remote_command(
+                args, registry, remote_spec, actor=actor, explicit_actor=explicit_actor, body=raw_body, request_id=request_id
+            )
 
     is_multi_wait = False
     if command == "wait":
@@ -354,9 +794,81 @@ async def run(args, *, commit_callbacks=None):
             raise UsageFailure("--inbox-kind requires --inbox")
         if args.no_advance and not args.consumer:
             raise UsageFailure("--no-advance requires --consumer")
+        if args.peek and not args.consumer:
+            raise UsageFailure("--peek requires --consumer")
+
+        # Partition wait targets across local vs remote nodes when multi-node refs are present.
+        if registry is not None:
+            local_threads: list[str] = []
+            local_names: list[str] = []
+            local_inboxes: list[str] = []
+            remote_targets: dict[str, dict[str, list[str]]] = {}
+
+            def _bucket(n: str) -> dict[str, list[str]]:
+                return remote_targets.setdefault(n, {"threads": [], "names": [], "inboxes": []})
+
+            for raw_t in args.thread:
+                rnode, bare = registry.parse_qualified_ref(raw_t, default_node=node_arg)
+                if rnode is None:
+                    local_threads.append(bare)
+                else:
+                    _bucket(rnode)["threads"].append(bare)
+            for raw_n in args.name:
+                rnode, bare = registry.parse_qualified_ref(raw_n, default_node=node_arg)
+                if rnode is None:
+                    local_names.append(bare)
+                else:
+                    _bucket(rnode)["names"].append(bare)
+            for raw_i in args.inbox:
+                rnode, bare = registry.parse_qualified_ref(raw_i, default_node=node_arg)
+                if rnode is not None and registry.is_same_bus(registry.get(rnode)):
+                    # Same shared bus -> listen directly on local busDir without SSH!
+                    rnode = None
+                if rnode is None:
+                    local_inboxes.append(bare)
+                else:
+                    _bucket(rnode)["inboxes"].append(bare)
+
+            if remote_targets:
+                if args.turn:
+                    raise UsageFailure("--turn is only supported for single-thread local wait")
+                local_tasks_obj = None
+                local_rows: list[dict] = []
+                if local_threads or local_names or local_inboxes:
+                    rt_local = Runtime(
+                        args.home,
+                        args.binary,
+                        args.app_socket,
+                        state_dir=getattr(args, "state_dir", None),
+                        bus_dir=getattr(args, "bus_dir", None),
+                        require_binary=bool(local_threads or local_names),
+                    )
+                    local_tasks_obj = Tasks(rt_local)
+                    for tid in local_threads:
+                        local_rows.append(await local_tasks_obj.resolve(thread=tid, provider=args.provider))
+                    for title in local_names:
+                        local_rows.append(await local_tasks_obj.resolve(name=title, provider=args.provider))
+                return await wait_across_nodes(
+                    registry=registry,
+                    local_tasks=local_tasks_obj,
+                    local_rows=local_rows,
+                    local_inboxes=local_inboxes,
+                    remote_targets=remote_targets,
+                    inbox_kinds=args.inbox_kind,
+                    markers=args.wake_on_marker,
+                    marker_mode=args.marker_match,
+                    consumer=args.consumer,
+                    no_advance=args.no_advance,
+                    timeout=args.timeout,
+                    idle_timeout=args.idle_timeout,
+                    sender=explicit_actor if args.external else actor,
+                    external=args.external,
+                    commit_callbacks=commit_callbacks,
+                )
+
         is_multi_wait = (
             (len(args.thread) + len(args.name) != 1)
-            or bool(args.inbox or args.wake_on_marker or args.consumer or args.idle_timeout or args.no_advance)
+            or bool(args.inbox or args.wake_on_marker or args.consumer or args.idle_timeout or args.no_advance or args.peek)
         )
         if args.turn and is_multi_wait:
             raise UsageFailure(
@@ -379,7 +891,7 @@ async def run(args, *, commit_callbacks=None):
             raise UsageFailure("--trim-inbox-days must be nonnegative")
 
     needs_binary = not (
-        command in {"inbox", "mail", "gc"}
+        command in {"inbox", "mail", "gc", "commit"}
         or (command == "wait" and not args.thread and not args.name)
     )
     runtime = Runtime(
@@ -387,10 +899,10 @@ async def run(args, *, commit_callbacks=None):
         args.binary,
         args.app_socket,
         state_dir=getattr(args, "state_dir", None),
+        bus_dir=getattr(args, "bus_dir", None),
         require_binary=needs_binary,
     )
     tasks = Tasks(runtime)
-    request_id = getattr(args, "request_id", None) or str(uuid.uuid4())
     description = {
         k: v
         for k, v in vars(args).items()
@@ -401,10 +913,15 @@ async def run(args, *, commit_callbacks=None):
     if body is not None:
         description["message"] = body
 
+    if command == "commit":
+        return await tasks.cursors.apply_commit(runtime.state, args.token)
+
     if command == "gc":
         return run_gc(
             runtime.state,
             runtime.run,
+            bus_dir=runtime.bus_dir,
+            shared_fs=runtime.shared_bus,
             max_age_days=args.max_age_days,
             trim_inbox_days=args.trim_inbox_days,
             dry_run=args.dry_run,
@@ -415,6 +932,7 @@ async def run(args, *, commit_callbacks=None):
         if args.mail_command == "send":
             if not actor:
                 raise UsageFailure("mail send requires an identity via --as, --sender, or CPR_AGENT")
+            tasks.presence.touch(actor, armed=False)
             mail_body = args.body
             if args.body_file:
                 mail_body = Path(args.body_file).read_text(encoding="utf-8")
@@ -439,10 +957,12 @@ async def run(args, *, commit_callbacks=None):
                 raise UsageFailure("mail check requires a reader identity via --as, --sender, or CPR_AGENT")
             if args.limit < 0:
                 raise UsageFailure("--limit must be nonnegative")
+            tasks.presence.touch(actor, armed=False)
             return await tasks.mail.check(scope=scope, reader=actor, limit=args.limit)
         if args.mail_command == "list":
             if not actor:
                 raise UsageFailure("mail list requires a reader identity via --as, --sender, or CPR_AGENT")
+            tasks.presence.touch(actor, armed=False)
             return await tasks.mail.list_mail(
                 scope=scope,
                 reader=actor,
@@ -455,6 +975,7 @@ async def run(args, *, commit_callbacks=None):
             return tasks.mail.read_mail(scope=scope, mail_id=args.mail_id)
         if not actor:
             raise UsageFailure("mail ack requires a reader identity via --as, --sender, or CPR_AGENT")
+        tasks.presence.touch(actor, armed=False)
         return await tasks.mail.ack(
             scope=scope,
             reader=actor,
@@ -477,6 +998,8 @@ async def run(args, *, commit_callbacks=None):
                     payload = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
                 except json.JSONDecodeError as error:
                     raise UsageFailure(f"Invalid --payload-file JSON: {error}") from error
+            if actor:
+                tasks.presence.touch(actor, channels=[args.channel], armed=False)
             push_desc = {
                 "command": "inbox.push",
                 "channel": args.channel,
@@ -530,16 +1053,36 @@ async def run(args, *, commit_callbacks=None):
                 rows = [r for r in rows if r["provider"] == args.provider]
             out = {
                 "version": __version__,
+                "node": runtime.node_id,
+                "bus": runtime.bus_name,
+                "sharedBus": runtime.shared_bus,
                 "home": str(runtime.home),
                 "stateDirectory": str(runtime.state),
+                "busDirectory": str(runtime.bus_dir),
                 "stateSource": runtime.state_source,
                 "configFile": str(runtime.config_file),
                 "binary": runtime.binary,
                 "runtimeDirectory": str(runtime.run),
                 "inboxChannelCount": len(tasks.inboxes.known_channels()),
                 "mailScopes": tasks.mail.list_scopes(),
+                "presenceCount": len([p for p in tasks.presence.list_instances() if p["status"] != "stale"]),
                 "servers": rows,
             }
+            warnings: list[str] = []
+            codex_net_fs = detect_network_fs(runtime.home)
+            if codex_net_fs:
+                warnings.append(
+                    f"CODEX_HOME ({runtime.home}) resides on network filesystem '{codex_net_fs}'; "
+                    f"never share CODEX_HOME across concurrent hosts"
+                )
+            state_net_fs = detect_network_fs(runtime.state)
+            if state_net_fs and runtime.bus_dir == runtime.state and runtime.shared_bus:
+                warnings.append(
+                    f"stateDir ({runtime.state}) is on network filesystem '{state_net_fs}' and shared with busDir; "
+                    f"set a node-local stateDir separate from shared busDir"
+                )
+            if warnings:
+                out["warnings"] = warnings
             meta = _install_meta()
             if meta is not None:
                 out["installMeta"] = meta
@@ -575,6 +1118,8 @@ async def run(args, *, commit_callbacks=None):
             marker_mode=args.marker_match,
             consumer=args.consumer,
             no_advance=args.no_advance,
+            peek_only=args.peek,
+            actor=actor,
             timeout=args.timeout,
             idle_timeout=args.idle_timeout,
             commit_callbacks=commit_callbacks,
@@ -665,6 +1210,14 @@ def main(argv=None):
         for callback in commit_callbacks:
             callback()
         return status_code(result)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 0
+    except DeliveryUnknownError as error:
+        print(json.dumps(error.to_dict(), ensure_ascii=True), file=sys.stderr)
+        return 7
+    except RemoteRpcError as error:
+        print(json.dumps({"error": str(error), "errorType": error.error_type, "node": error.node}, ensure_ascii=True), file=sys.stderr)
+        return error.exit_code
     except (UsageFailure, ConsumerBusyError, MailUsageError, InboxUsageError, ConfigUsageError) as error:
         print(json.dumps({"error": str(error), "errorType": type(error).__name__}, ensure_ascii=True), file=sys.stderr)
         return 2

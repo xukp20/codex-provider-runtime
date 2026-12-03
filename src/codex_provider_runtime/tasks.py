@@ -14,6 +14,7 @@ import uuid
 
 from .inbox import CursorStore, InboxDoorbell, InboxStore, match_markers, validate_name
 from .mail import MailStore
+from .presence import PresenceStore
 from .runtime import Endpoint, Runtime, RuntimeFailure
 from .state import FileLock, atomic_json, key, locked, read_json
 from .transport import RpcError, TransportError
@@ -55,22 +56,40 @@ class Tasks:
         return getattr(self.runtime, "run", self.runtime.state / "run")
 
     @property
+    def _bus_dir(self) -> Path:
+        return getattr(self.runtime, "bus_dir", self.runtime.state)
+
+    @property
+    def _shared_bus(self) -> bool:
+        return bool(getattr(self.runtime, "shared_bus", False))
+
+    @property
+    def _node_id(self) -> str:
+        return str(getattr(self.runtime, "node_id", "local"))
+
+    @property
     def inboxes(self) -> InboxStore:
-        return InboxStore(self.runtime.state, self._run_dir)
+        return InboxStore(self._bus_dir, self._run_dir, shared_fs=self._shared_bus)
 
     @property
     def cursors(self) -> CursorStore:
-        return CursorStore(self.runtime.state, self._run_dir)
+        return CursorStore(self._bus_dir, self._run_dir, shared_fs=self._shared_bus, node_id=self._node_id)
 
     @property
     def mail(self) -> MailStore:
-        return MailStore(self.runtime.state)
+        return MailStore(self._bus_dir, shared_fs=self._shared_bus)
+
+    @property
+    def presence(self) -> PresenceStore:
+        return PresenceStore(self._bus_dir, self._node_id, shared_fs=self._shared_bus)
 
     async def catalogs(self):
         primary = await self.runtime.catalog()
         endpoints = [primary]
         for path in self.runtime.run.glob("*.json"):
             record = read_json(path)
+            if not isinstance(record, dict) or not record.get("provider") or not record.get("socket"):
+                continue
             ep = Endpoint(**{k: record.get(k) for k in Endpoint.__dataclass_fields__})
             if ep.socket != primary.socket:
                 endpoints.append(ep)
@@ -407,6 +426,10 @@ class Tasks:
         marker_mode: str = "line",
         consumer: str | None = None,
         no_advance: bool = False,
+        peek_only: bool = False,
+        lease_epoch: int | None = None,
+        cancel_event: asyncio.Event | None = None,
+        actor: str | None = None,
         timeout: float = 3600,
         idle_timeout: float = 0,
         disconnect_grace: float = 15.0,
@@ -426,7 +449,7 @@ class Tasks:
         @asynccontextmanager
         async def maybe_lease():
             if consumer:
-                async with self.cursors.lease(consumer):
+                async with self.cursors.lease(consumer, epoch=lease_epoch):
                     yield
             else:
                 yield
@@ -434,7 +457,13 @@ class Tasks:
         @asynccontextmanager
         async def maybe_doorbell():
             if channels:
-                async with InboxDoorbell(self._run_dir, self.runtime.state, channels) as bell:
+                async with InboxDoorbell(
+                    self._run_dir,
+                    self._bus_dir,
+                    channels,
+                    poll_interval=poll_interval,
+                    hybrid_poll=self._shared_bus,
+                ) as bell:
                     yield bell
             else:
                 yield None
@@ -763,9 +792,23 @@ class Tasks:
                         await asyncio.sleep(min(poll_interval, rem) if rem is not None else poll_interval)
 
             async with maybe_doorbell() as bell:
+                presence_agent = actor or consumer
+                if presence_agent or channels:
+                    self.presence.touch(
+                        presence_agent,
+                        channels=channels,
+                        armed=True,
+                        socket_paths=bell.socket_paths if bell is not None else [],
+                        ttl=max(300.0, float(timeout or 300.0)),
+                    )
                 watcher_tasks: list[asyncio.Task] = []
                 if bell is not None:
                     watcher_tasks.append(asyncio.create_task(watch_inboxes(bell), name="wait-inboxes"))
+                if cancel_event is not None:
+                    async def watch_cancel():
+                        await cancel_event.wait()
+                        wake_event.set()
+                    watcher_tasks.append(asyncio.create_task(watch_cancel(), name="wait-cancel"))
                 by_provider: dict[str, list[dict]] = {}
                 for row in unique_rows:
                     by_provider.setdefault(row["modelProvider"], []).append(row)
@@ -780,7 +823,7 @@ class Tasks:
                     elif rem > 0:
                         with suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(wake_event.wait(), timeout=rem)
-                    if wake_event.is_set() and channels:
+                    if wake_event.is_set() and channels and not (cancel_event and cancel_event.is_set()):
                         scan_inboxes()
                 finally:
                     for task in watcher_tasks:
@@ -788,28 +831,51 @@ class Tasks:
                     for task in watcher_tasks:
                         with suppress(asyncio.CancelledError):
                             await task
+                    if presence_agent or channels:
+                        self.presence.disarm()
 
             for st in working_cursor["threads"].values():
                 st.pop("_uninitialized", None)
 
+            if cancel_event is not None and cancel_event.is_set() and not events:
+                return {
+                    "status": "cancelled",
+                    "worst": "info",
+                    "events": [],
+                    "threads": thread_snapshots,
+                    "cursor": {"consumer": consumer, "advanced": False},
+                }
+
             def commit():
-                if consumer and not no_advance and events:
+                if consumer and not no_advance and not peek_only and events:
                     self.cursors.save_sync(consumer, working_cursor)
 
             if events:
                 severities = {e.get("severity", "info") for e in events}
                 worst = "error" if "error" in severities else ("warning" if "warning" in severities else "info")
-                if commit_callbacks is not None:
-                    commit_callbacks.append(commit)
+                commit_token = None
+                if peek_only:
+                    if consumer and not no_advance:
+                        commit_token = self.cursors.stage_commit(self.runtime.state, consumer, working_cursor)
                 else:
-                    commit()
-                return {
+                    if commit_callbacks is not None:
+                        commit_callbacks.append(commit)
+                    else:
+                        commit()
+                out = {
                     "status": "events",
                     "worst": worst,
                     "events": events,
                     "threads": thread_snapshots,
-                    "cursor": {"consumer": consumer, "advanced": bool(consumer and not no_advance)},
+                    "cursor": {
+                        "consumer": consumer,
+                        "advanced": bool(consumer and not no_advance and not peek_only),
+                        **({"peek": True} if peek_only else {}),
+                    },
                 }
+                if commit_token is not None:
+                    out["commitToken"] = commit_token
+                return out
             return {
                 "status": "timeout",
                 "worst": "info",

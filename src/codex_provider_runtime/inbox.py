@@ -112,27 +112,49 @@ def poke_doorbells(run_dir: Path, channel: str) -> int:
 
 
 class InboxDoorbell:
-    """Zero-polling AF_UNIX DGRAM listener on POSIX; stat-polling fallback on Windows."""
+    """Zero-polling AF_UNIX DGRAM listener on POSIX; hybrid stat-wake for shared bus; stat-polling fallback on Windows."""
 
-    def __init__(self, run_dir: Path, state_dir: Path, channels: list[str], *, poll_interval: float = 0.25):
+    def __init__(
+        self,
+        run_dir: Path,
+        state_dir: Path,
+        channels: list[str],
+        *,
+        poll_interval: float = 0.25,
+        hybrid_poll: bool = False,
+    ):
         self.run_dir = run_dir
         self.state_dir = state_dir
         self.channels = list(dict.fromkeys(validate_name(ch, "channel") for ch in channels))
         self.poll_interval = poll_interval
+        self.hybrid_poll = bool(hybrid_poll)
         self.event = asyncio.Event()
         self._sockets: list[tuple[socket.socket, Path]] = []
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._snapshots: dict[str, tuple[int, int]] = {}
+        self._snapshots: dict[str, tuple[int, int, int, int]] = {}
+
+    @property
+    def socket_paths(self) -> list[str]:
+        return [str(p) for _, p in self._sockets]
 
     def _jsonl_path(self, channel: str) -> Path:
         return self.state_dir / "inboxes" / f"{key(channel)}.jsonl"
 
-    def _stat_snapshot(self, channel: str) -> tuple[int, int]:
+    def _meta_path(self, channel: str) -> Path:
+        return self.state_dir / "inboxes" / f"{key(channel)}.meta.json"
+
+    def _stat_snapshot(self, channel: str) -> tuple[int, int, int, int]:
         try:
-            st = self._jsonl_path(channel).stat()
-            return (st.st_size, st.st_mtime_ns)
+            st1 = self._jsonl_path(channel).stat()
+            s1, m1 = st1.st_size, st1.st_mtime_ns
         except FileNotFoundError:
-            return (0, 0)
+            s1, m1 = 0, 0
+        try:
+            st2 = self._meta_path(channel).stat()
+            s2, m2 = st2.st_size, st2.st_mtime_ns
+        except FileNotFoundError:
+            s2, m2 = 0, 0
+        return (s1, m1, s2, m2)
 
     async def __aenter__(self):
         self._loop = asyncio.get_running_loop()
@@ -152,7 +174,7 @@ class InboxDoorbell:
                     raise
                 self._sockets.append((sock, sock_path))
                 self._loop.add_reader(sock.fileno(), self._on_readable, sock)
-        else:
+        if not UNIX_DGRAM_SUPPORTED or self.hybrid_poll:
             for channel in self.channels:
                 self._snapshots[channel] = self._stat_snapshot(channel)
         return self
@@ -167,8 +189,17 @@ class InboxDoorbell:
                 break
         self.event.set()
 
+    def _check_stat_changes(self) -> bool:
+        changed = False
+        for channel in self.channels:
+            current = self._stat_snapshot(channel)
+            if current != self._snapshots.get(channel):
+                self._snapshots[channel] = current
+                changed = True
+        return changed
+
     async def wait(self, timeout: float | None = None) -> bool:
-        if UNIX_DGRAM_SUPPORTED:
+        if UNIX_DGRAM_SUPPORTED and not self.hybrid_poll:
             try:
                 if timeout is None:
                     await self.event.wait()
@@ -181,13 +212,7 @@ class InboxDoorbell:
 
         deadline = time.monotonic() + timeout if timeout is not None else None
         while True:
-            changed = False
-            for channel in self.channels:
-                current = self._stat_snapshot(channel)
-                if current != self._snapshots.get(channel):
-                    self._snapshots[channel] = current
-                    changed = True
-            if changed or self.event.is_set():
+            if self._check_stat_changes() or self.event.is_set():
                 self.event.clear()
                 return True
             if deadline is not None:
@@ -197,7 +222,15 @@ class InboxDoorbell:
                 sleep_for = min(self.poll_interval, remaining)
             else:
                 sleep_for = self.poll_interval
-            await asyncio.sleep(sleep_for)
+            if UNIX_DGRAM_SUPPORTED:
+                try:
+                    await asyncio.wait_for(self.event.wait(), sleep_for)
+                    self.event.clear()
+                    return True
+                except asyncio.TimeoutError:
+                    continue
+            else:
+                await asyncio.sleep(sleep_for)
 
     async def __aexit__(self, *_):
         for sock, sock_path in self._sockets:
@@ -214,9 +247,10 @@ class InboxDoorbell:
 class InboxStore:
     """Append-only JSONL inbox channels with monotonic high-watermark sequence numbers."""
 
-    def __init__(self, state_dir: Path, run_dir: Path):
+    def __init__(self, state_dir: Path, run_dir: Path, *, shared_fs: bool = False):
         self.state_dir = state_dir
         self.run_dir = run_dir
+        self.shared_fs = bool(shared_fs)
         self.root = state_dir / "inboxes"
 
     def events_path(self, channel: str) -> Path:
@@ -288,7 +322,7 @@ class InboxStore:
         ch_key = key(channel)
         private_dir(self.root)
         new_channel_warning: str | None = None
-        async with locked(self.lock_path(channel), timeout=30):
+        async with locked(self.lock_path(channel), timeout=30, shared_fs=self.shared_fs):
             existed = self.meta_path(channel).is_file() or self.events_path(channel).is_file()
             if not existed:
                 existing = self.known_channels()
@@ -343,7 +377,7 @@ class InboxStore:
         events_file = self.events_path(channel)
         if not events_file.is_file():
             return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
-        with FileLock(self.lock_path(channel), timeout=30):
+        with FileLock(self.lock_path(channel), timeout=30, shared_fs=self.shared_fs):
             if not events_file.is_file():
                 return {"channel": channel, "removedEvents": 0, "keptEvents": 0, "bytesFreed": 0}
             old_size = events_file.stat().st_size
@@ -415,11 +449,13 @@ def format_inbox_list_text(data: dict) -> str:
 
 
 class CursorStore:
-    """Unified consumer watermark store and non-blocking lease lock."""
+    """Unified consumer watermark store, epoch-capable lease, and two-phase commit staging."""
 
-    def __init__(self, state_dir: Path, run_dir: Path):
+    def __init__(self, state_dir: Path, run_dir: Path, *, shared_fs: bool = False, node_id: str = "local"):
         self.state_dir = state_dir
         self.run_dir = run_dir
+        self.shared_fs = bool(shared_fs)
+        self.node_id = node_id
         self.root = state_dir / "cursors"
 
     def path(self, consumer: str) -> Path:
@@ -430,6 +466,10 @@ class CursorStore:
 
     def lease_path(self, consumer: str) -> Path:
         return self.run_dir / f"consumer-{key(validate_name(consumer, 'consumer'))}.lock"
+
+    def lease_meta_path(self, consumer: str) -> Path:
+        base = self.root if self.shared_fs else (self.run_dir / "leases")
+        return base / f"consumer-{key(validate_name(consumer, 'consumer'))}.lease.json"
 
     def load(self, consumer: str) -> dict:
         consumer = validate_name(consumer, "consumer")
@@ -447,7 +487,7 @@ class CursorStore:
         payload = copy.deepcopy(data)
         payload["consumer"] = consumer
         payload["updatedAt"] = time.time()
-        with FileLock(self.lock_path(consumer), timeout=30):
+        with FileLock(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
             atomic_json(self.path(consumer), payload)
 
     async def save(self, consumer: str, data: dict) -> None:
@@ -455,7 +495,7 @@ class CursorStore:
         payload = copy.deepcopy(data)
         payload["consumer"] = consumer
         payload["updatedAt"] = time.time()
-        async with locked(self.lock_path(consumer), timeout=30):
+        async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
             atomic_json(self.path(consumer), payload)
 
     async def ack_inbox(self, consumer: str, channel: str, seq: int) -> dict:
@@ -463,7 +503,7 @@ class CursorStore:
         channel = validate_name(channel, "channel")
         if seq < 0:
             raise ValueError("Sequence number must be nonnegative")
-        async with locked(self.lock_path(consumer), timeout=30):
+        async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
             data = self.load(consumer)
             data["inboxes"][channel] = {"lastSeq": seq}
             data["updatedAt"] = time.time()
@@ -480,7 +520,7 @@ class CursorStore:
         seen_item_counts: dict[str, int] | None = None,
     ) -> dict:
         consumer = validate_name(consumer, "consumer")
-        async with locked(self.lock_path(consumer), timeout=30):
+        async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
             data = self.load(consumer)
             entry = {
                 "baselineTurnId": baseline_turn_id,
@@ -493,15 +533,120 @@ class CursorStore:
             atomic_json(self.path(consumer), data)
             return entry
 
-    @asynccontextmanager
-    async def lease(self, consumer: str):
+    def stage_commit(self, local_state_dir: Path, consumer: str, working_cursor: dict) -> str:
+        """Stage a pending cursor advancement for two-phase remote wait commit."""
         consumer = validate_name(consumer, "consumer")
-        lock = FileLock(self.lease_path(consumer), timeout=0)
+        token = f"cmt-{uuid.uuid4().hex}"
+        commits_dir = private_dir(local_state_dir / "commits")
+        atomic_json(commits_dir / f"{token}.json", {
+            "token": token,
+            "consumer": consumer,
+            "cursor": copy.deepcopy(working_cursor),
+            "stagedAt": time.time(),
+            "committed": False,
+        })
+        return token
+
+    async def apply_commit(self, local_state_dir: Path, token: str) -> dict:
+        """Atomically apply a previously staged two-phase wait commit token (idempotent)."""
+        cleaned = (token or "").strip()
+        if not cleaned or not cleaned.startswith("cmt-") or any(ch in cleaned for ch in "/\\.."):
+            raise InboxUsageError("Invalid commit token")
+        commit_path = local_state_dir / "commits" / f"{cleaned}.json"
+        async with locked(commit_path.with_suffix(".lock"), timeout=30):
+            record = read_json(commit_path)
+            if not isinstance(record, dict) or not record.get("consumer"):
+                raise InboxUsageError(f"Unknown or expired commit token: {cleaned}")
+            if record.get("committed"):
+                return {"token": cleaned, "consumer": record["consumer"], "committed": True, "alreadyCommitted": True}
+            consumer = record["consumer"]
+            staged = record.get("cursor") or {}
+            async with locked(self.lock_path(consumer), timeout=30, shared_fs=self.shared_fs):
+                current = self.load(consumer)
+                # Merge staged advancements monotonically so interleaved acks are preserved.
+                for ch, ch_state in (staged.get("inboxes") or {}).items():
+                    staged_seq = int((ch_state or {}).get("lastSeq") or 0)
+                    cur_seq = int((current["inboxes"].get(ch) or {}).get("lastSeq") or 0)
+                    if staged_seq >= cur_seq:
+                        current["inboxes"][ch] = {"lastSeq": staged_seq}
+                for tid, t_state in (staged.get("threads") or {}).items():
+                    if isinstance(t_state, dict):
+                        current["threads"][tid] = t_state
+                current["updatedAt"] = time.time()
+                atomic_json(self.path(consumer), current)
+            record["committed"] = True
+            record["committedAt"] = time.time()
+            atomic_json(commit_path, record)
+            return {"token": cleaned, "consumer": consumer, "committed": True, "alreadyCommitted": False}
+
+    @asynccontextmanager
+    async def lease(self, consumer: str, *, epoch: int | None = None, stale_after: float = 3600.0):
+        consumer = validate_name(consumer, "consumer")
+        if not self.shared_fs and epoch is None:
+            lock = FileLock(self.lease_path(consumer), timeout=0)
+            try:
+                lock.acquire()
+            except TimeoutError as error:
+                raise ConsumerBusyError(f"Consumer '{consumer}' is already locked by another wait process") from error
+            try:
+                yield
+            finally:
+                lock.release()
+            return
+
+        import psutil
+
+        meta_path = self.lease_meta_path(consumer)
+        lock_path = meta_path.with_suffix(".lock")
+        lease_id = uuid.uuid4().hex
+        now = time.time()
+        my_epoch = int(epoch) if epoch is not None else int(now * 1000)
         try:
-            lock.acquire()
-        except TimeoutError as error:
-            raise ConsumerBusyError(f"Consumer '{consumer}' is already locked by another wait process") from error
+            my_boot = float(psutil.boot_time())
+        except Exception:
+            my_boot = 0.0
+
+        async with locked(lock_path, timeout=15, shared_fs=self.shared_fs):
+            existing = read_json(meta_path)
+            if isinstance(existing, dict) and existing.get("active"):
+                ex_epoch = int(existing.get("epoch") or 0)
+                ex_node = existing.get("node")
+                ex_pid = existing.get("pid")
+                ex_boot = float(existing.get("bootTime") or 0.0)
+                ex_updated = float(existing.get("updatedAt") or 0.0)
+                same_node = ex_node == self.node_id
+                alive = True
+                if same_node:
+                    same_boot = my_boot == 0.0 or ex_boot == 0.0 or abs(my_boot - ex_boot) < 5.0
+                    alive = same_boot and isinstance(ex_pid, int) and ex_pid > 0 and psutil.pid_exists(ex_pid)
+                else:
+                    alive = (now - ex_updated) < stale_after
+                if alive:
+                    # Strictly higher explicit epoch from the same consumer cleanly preempts
+                    # stale/orphaned leases after half-open network partitions.
+                    can_preempt = epoch is not None and my_epoch > ex_epoch
+                    if not can_preempt:
+                        raise ConsumerBusyError(
+                            f"Consumer '{consumer}' is already locked by another wait process "
+                            f"(node={ex_node}, epoch={ex_epoch})"
+                        )
+            atomic_json(meta_path, {
+                "consumer": consumer,
+                "leaseId": lease_id,
+                "epoch": my_epoch,
+                "node": self.node_id,
+                "pid": os.getpid(),
+                "bootTime": my_boot,
+                "updatedAt": now,
+                "active": True,
+            })
         try:
             yield
         finally:
-            lock.release()
+            with suppress(Exception):
+                async with locked(lock_path, timeout=5, shared_fs=self.shared_fs):
+                    current = read_json(meta_path)
+                    if isinstance(current, dict) and current.get("leaseId") == lease_id:
+                        current["active"] = False
+                        current["releasedAt"] = time.time()
+                        atomic_json(meta_path, current)

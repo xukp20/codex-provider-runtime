@@ -1,0 +1,99 @@
+name: Release Packages & Checksums
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and upload (defaults to latest release)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-asset-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release view --repo "$REPO" --json tagName -q .tagName)"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify pyproject.toml version matches tag
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          PKG_VER="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          if [ "v${PKG_VER}" != "$TAG" ]; then
+            echo "::error::pyproject.toml version (v${PKG_VER}) does not match release tag (${TAG})"
+            exit 1
+          fi
+
+      - name: Install build & test dependencies
+        run: |
+          python3 -m pip install --upgrade pip build
+          python3 -m pip install -e ".[test]"
+
+      - name: Run unit test suite
+        run: |
+          pytest -q tests/test_config.py tests/test_mail.py tests/test_inbox_and_multi_wait.py tests/test_tasks.py tests/test_transport.py tests/test_install.py tests/test_multi_node.py
+
+      - name: Build Python wheel, sdist, and portable bundles
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          rm -rf dist build_bundle
+          python3 -m build --outdir dist
+
+          # Build clean portable bundle (tar.gz for Linux/macOS + zip for Windows)
+          STAGE="build_bundle/codex-provider-runtime-${TAG}"
+          mkdir -p "$STAGE"
+          python3 - "$STAGE" <<'PY'
+          import importlib.util, pathlib, sys
+          spec = importlib.util.spec_from_file_location("cpr_install", "scripts/install.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.copy_source(pathlib.Path(".").resolve(), pathlib.Path(sys.argv[1]).resolve())
+          PY
+          tar -C build_bundle -czf "dist/codex-provider-runtime-${TAG}-bundle.tar.gz" "codex-provider-runtime-${TAG}"
+          (cd build_bundle && zip -qr "../dist/codex-provider-runtime-${TAG}-bundle.zip" "codex-provider-runtime-${TAG}")
+
+          (cd dist && sha256sum *.whl *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt --clobber

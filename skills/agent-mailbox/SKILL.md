@@ -61,4 +61,9 @@ python RUNTIME_ROOT/scripts/run.py inbox ack --channel lean-coord --consumer agy
 ## Safety & Maintenance
 
 - Never attempt to push or inject messages into AGY or Claude internal servers; use `mail` or receiver-armed `inbox` doorbells only.
-- Use `python RUNTIME_ROOT/scripts/run.py gc --dry-run` (and without `--dry-run` when desired) to prune expired `receipts/` and `watches/` files without touching `mail/` or `cursors/`.
+- Use `python RUNTIME_ROOT/scripts/run.py gc --dry-run` (and without `--dry-run` when desired) to prune expired `receipts/`, `commits/`, `presence/`, and `watches/` files without touching `mail/` or `cursors/`.
+
+## Multi-Node Extension (Opt-In)
+
+- Omit `--node` for local work (zero change from single-machine usage). Pass `--node NAME` to address another configured machine's bus, `<node>:<channel>` inside `wait --inbox` for cross-node waiting, or `node inventory --node all --format text` to locate agents and channels across machines.
+- Read [multi-node](../../docs/multi-node.md) **only** when registering nodes (`node add`), separating a shared CephFS/NFSv4 `busDir`, or troubleshooting cross-machine SSH/Windows connectivity.

@@ -1,0 +1,23 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in codex-provider-runtime
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., Linux/macOS/Windows, Python 3.11, cpr version, single-node or SSH multi-node"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / doctor output
+      description: Redact any private hostnames, provider names, or tokens.
