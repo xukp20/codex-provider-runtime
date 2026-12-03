@@ -15,7 +15,11 @@ from codex_provider_runtime.transport import Rpc, RpcError, TransportError
 
 
 BINARY = Path(os.environ.get('CPR_TEST_BINARY') or
-              '/root/.cache/codex-provider-runtime/toolchains/0.167.0/codex')
+              (Path.home() / '.cache/codex-provider-runtime/toolchains/0.167.0/codex'))
+try:
+    HAS_BINARY = BINARY.is_file()
+except OSError:
+    HAS_BINARY = False
 UNIX_FIXTURE = os.name != 'nt' and hasattr(socket, 'AF_UNIX')
 
 
@@ -135,7 +139,7 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
 
-@unittest.skipUnless(UNIX_FIXTURE and BINARY.is_file() and importlib.util.find_spec('wsproto'),
+@unittest.skipUnless(UNIX_FIXTURE and HAS_BINARY and importlib.util.find_spec('wsproto'),
                      'Python Unix server fixture and native proxy binary required')
 class ProxyRpcTests(RpcTests):
     async def asyncSetUp(self):
