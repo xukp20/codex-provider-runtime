@@ -2,6 +2,12 @@
 
 All notable changes to `codex-provider-runtime` (`cpr`) are documented in this file.
 
+## [0.4.1] - 2026-12-03
+
+### Improved
+- Accepted `--as` directly on the `wait` subcommand (matching `mail` and `inbox push` flag ergonomics) while keeping global `--as` fully supported.
+- Updated `README.md` / `README.zh-CN.md` installation guides with direct GitHub Release bundle (`.tar.gz` / `.zip`) and Python wheel (`.whl`) one-line install commands.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

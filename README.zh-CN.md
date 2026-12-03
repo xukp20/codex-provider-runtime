@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.4.0-blue?style=flat-square" alt="Version 0.4.0" />
+  <img src="https://img.shields.io/badge/version-0.4.1-blue?style=flat-square" alt="Version 0.4.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude%20%7C%20Gemini-0f766e?style=flat-square" alt="Codex, Claude, Gemini" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -200,6 +200,33 @@ cpr gc --max-age-days 14 --format text
 ---
 
 ## 安装与技能分布
+
+### 方式一：从 GitHub Release 直接下载便携包安装（推荐，无需 `git clone`）
+
+前往 [GitHub Releases](https://github.com/xukp20/codex-provider-runtime/releases) 获取最新版本，或直接运行：
+
+```bash
+# Linux / macOS（一键安装到 Codex、Claude 与 Gemini/AGY）
+curl -fsSL https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex-provider-runtime-v0.4.1-bundle.tar.gz -o /tmp/cpr.tar.gz
+tar -xzf /tmp/cpr.tar.gz -C /tmp
+python3 /tmp/codex-provider-runtime-v0.4.1/scripts/install.py --target both --external-home ~/.gemini/config
+```
+
+```powershell
+# Windows PowerShell（一键安装到 Codex、Claude 与 Windows AGY）
+$zip = "$env:TEMP\cpr.zip"; $dir = "$env:TEMP\cpr-bundle"
+Invoke-WebRequest "https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex-provider-runtime-v0.4.1-bundle.zip" -OutFile $zip
+Expand-Archive $zip $dir -Force
+python "$dir\codex-provider-runtime-v0.4.1\scripts\install.py" --target both --external-home "$env:USERPROFILE\.gemini\config"
+```
+
+仅需安装 `cpr` 命令行工具（不含 Skill 软链）也可以直接用 `pip` 安装 Release 中的 `.whl` 包：
+
+```bash
+pip install https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex_provider_runtime-0.4.1-py3-none-any.whl
+```
+
+### 方式二：从源码仓库安装
 
 使用 [scripts/install.py](scripts/install.py) 一次性向多端安装自包含代码树、内置依赖（不依赖可编辑源码目录）及相对路径 Skill 软链，且**绝不改动 Codex 配置文件**：
 

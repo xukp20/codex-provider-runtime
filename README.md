@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.4.0-blue?style=flat-square" alt="Version 0.4.0" />
+  <img src="https://img.shields.io/badge/version-0.4.1-blue?style=flat-square" alt="Version 0.4.1" />
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude%20%7C%20Gemini-0f766e?style=flat-square" alt="Codex, Claude, Gemini" />
   <img src="https://img.shields.io/badge/transport-AF__UNIX%20%2B%20JSON--RPC-1f2937?style=flat-square" alt="AF_UNIX + JSON-RPC" />
@@ -200,6 +200,33 @@ cpr gc --max-age-days 14 --format text
 ---
 
 ## Install
+
+### Option 1: Install from GitHub Release Bundles (Recommended, No `git clone` Needed)
+
+Grab the latest release from [GitHub Releases](https://github.com/xukp20/codex-provider-runtime/releases), or run directly:
+
+```bash
+# Linux / macOS (installs skills + vendored runtime into Codex, Claude, and Gemini/AGY)
+curl -fsSL https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex-provider-runtime-v0.4.1-bundle.tar.gz -o /tmp/cpr.tar.gz
+tar -xzf /tmp/cpr.tar.gz -C /tmp
+python3 /tmp/codex-provider-runtime-v0.4.1/scripts/install.py --target both --external-home ~/.gemini/config
+```
+
+```powershell
+# Windows PowerShell (installs skills + vendored runtime into Codex, Claude, and Windows AGY)
+$zip = "$env:TEMP\cpr.zip"; $dir = "$env:TEMP\cpr-bundle"
+Invoke-WebRequest "https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex-provider-runtime-v0.4.1-bundle.zip" -OutFile $zip
+Expand-Archive $zip $dir -Force
+python "$dir\codex-provider-runtime-v0.4.1\scripts\install.py" --target both --external-home "$env:USERPROFILE\.gemini\config"
+```
+
+If you only need the standalone `cpr` CLI (without agent skill symlinks), install the pure-Python wheel directly:
+
+```bash
+pip install https://github.com/xukp20/codex-provider-runtime/releases/latest/download/codex_provider_runtime-0.4.1-py3-none-any.whl
+```
+
+### Option 2: Install from Source Checkout
 
 Use [scripts/install.py](scripts/install.py) to install self-contained code trees, vendored runtime dependencies, and relative skill symlinks across Codex, Claude, and Gemini/AGY without touching your Codex configuration:
 

@@ -133,6 +133,7 @@ def parser():
             q.add_argument("--turn")
             mutation(q)
     q = commands.add_parser("wait")
+    q.add_argument("--as", dest="sub_as", help="Agent identity for presence/attribution (or global --as / CPR_AGENT)")
     q.add_argument("--thread", action="append", default=[])
     q.add_argument("--name", action="append", default=[])
     q.add_argument("--provider")

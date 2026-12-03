@@ -405,6 +405,17 @@ def test_cross_node_multiplexed_wait_over_mock_ssh(tmp_path: Path, monkeypatch, 
     assert waited["events"][0]["node"] == "cpu05"
     assert waited["events"][0]["summary"] == "Remote task done"
 
+    # Verify subcommand-level --as works identically on `wait` (matches mail/inbox UX)
+    code, out, err = _run_cli(
+        [
+            "wait", "--inbox", "local-ch", "--consumer", "lead-sub-as",
+            "--as", "lead-sub-as", "--timeout", "0.1",
+        ],
+        capsys,
+    )
+    assert code == 5, err
+    assert json.loads(out)["status"] == "timeout"
+
     # Confirm two-phase commit actually advanced the remote cursor after stdout flush!
     code, out, err = _run_cli(
         [
